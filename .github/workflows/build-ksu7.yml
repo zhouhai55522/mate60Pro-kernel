@@ -1,0 +1,82 @@
+name: ksu7
+on: workflow_dispatch
+jobs:
+  b:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    steps:
+    - run: |
+        sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+        df -h
+    - run: sudo apt-get update && sudo apt-get install -y bc bison flex libssl-dev libelf-dev build-essential python3 git curl xz-utils gcc-aarch64-linux-gnu
+    - run: |
+        set -e
+        cd $HOME
+        ok=0
+        for U in \
+          https://github.com/Iceows/android_prebuilts_clang_host_linux-x86_clang-r416183b1/archive/refs/heads/main.tar.gz \
+          https://github.com/YangQi0408/clang-r416183b1/archive/refs/heads/main.tar.gz \
+          https://github.com/kindle4jerry/clang-r416183b1/archive/refs/heads/master.tar.gz ; do
+          if curl -fL -o c.tgz "$U"; then tar xzf c.tgz; ok=1; echo GOT $U; break; fi
+        done
+        [ $ok = 1 ] || { echo no-clang-source; exit 1; }
+        CL=$(dirname "$(dirname "$(find $HOME -type f -path '*/bin/clang' | head -1)")")
+        echo CLANG_DIR=$CL
+        "$CL/bin/clang" --version | head -3
+        echo "CLANG_DIR=$CL" >> $GITHUB_ENV
+    - run: git clone --depth 1 https://github.com/SkipM4/android_kernel_huawei_allen a
+    - run: |
+        cd a
+        # KernelSU-Next dev 分支：纯 kprobe 方案，Kconfig 无 hook 选项
+        curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/dev/kernel/setup.sh" | bash -s dev
+        echo "--- Huawei 5.10 API compat patches ---"
+        python3 - <<'PY'
+        from pathlib import Path
+        p = Path("KernelSU-Next/kernel/manager/pkg_observer.c")
+        s = p.read_text()
+        s = s.replace("#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)", "#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)")
+        p.write_text(s)
+        p = Path("KernelSU-Next/kernel/selinux/sepolicy.c")
+        s = p.read_text()
+        s = s.replace("ebitmap_init(&db->type_attr_map_array[value - 1]);", "ebitmap_init(&db->type_attr_map_array[value - 1], false);")
+        p.write_text(s)
+        print("patched: pkg_observer fsnotify guard + ebitmap_init 2-arg")
+        PY
+        grep -n "fsnotify_alloc_group" KernelSU-Next/kernel/manager/pkg_observer.c | head -3
+        grep -n "ebitmap_init(&db->type_attr_map_array" KernelSU-Next/kernel/selinux/sepolicy.c | head -3
+        echo "--- check ---"; ls drivers | grep -i ksu || true; grep -n kernelsu drivers/Makefile || true
+    - run: |
+        cd a
+        set -o pipefail
+        export PATH="$CLANG_DIR/bin:$PATH"
+        mkdir -p out
+        M(){ make ARCH=arm64 O=$PWD/out LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CLANG_PREBUILTS_PATH="$CLANG_DIR/" LOCALVERSION= LD="$CLANG_DIR/bin/ld.lld --thinlto-jobs=2 --thinlto-cache-policy=cache_size_bytes=1g" "$@"; }
+        M allen_relaxed_defconfig
+        ./scripts/config --file out/.config -e KPROBES
+        ./scripts/config --file out/.config -e KPROBE_EVENTS
+        ./scripts/config --file out/.config -e KRETPROBES
+        ./scripts/config --file out/.config -e MODULE_FORCE_LOAD
+        ./scripts/config --file out/.config -d MODVERSIONS
+        ./scripts/config --file out/.config -e KSU
+        ./scripts/config --file out/.config -d HUAWEI_HIDESYMS
+        ./scripts/config --file out/.config -d HW_SLUB_SANITIZE
+        ./scripts/config --file out/.config -d HKIP_ATKINFO
+        ./scripts/config --file out/.config -d HW_KERNEL_STP
+        ./scripts/config --file out/.config -d PANIC_ON_OOPS
+        ./scripts/config --file out/.config -d HKIP_SELINUX_PROT
+        ./scripts/config --file out/.config -d HKIP_MODULE_ALLOC
+        ./scripts/config --file out/.config -d HKIP_PACGA
+        ./scripts/config --file out/.config -d HKIP_EARLY_RODATA_PROTECTION
+        ./scripts/config --file out/.config -d HKIP_PROTECT_SYSCTL_TABLE
+        ./scripts/config --file out/.config -d INTEGRITY
+        ./scripts/config --file out/.config -d INTEGRITY_AUDIT
+        M olddefconfig
+        echo "=== config check ==="
+        grep -E 'CONFIG_KSU|CONFIG_KPROBES=|CONFIG_KRETPROBES|CONFIG_EXT4_FS=|CONFIG_HUAWEI_HIDESYMS|CONFIG_HKIP_ATKINFO' out/.config || true
+        if ! grep -q '^CONFIG_KSU=y' out/.config; then echo "FATAL: KSU not enabled"; exit 4; fi
+        if ! grep -q '^CONFIG_KPROBES=y' out/.config; then echo "FATAL: KPROBES not enabled"; exit 5; fi
+        M -j2 Image 2>&1 | tail -150
+    - uses: actions/upload-artifact@v4
+      with:
+        name: img
+        path: a/out/arch/arm64/boot/Image
