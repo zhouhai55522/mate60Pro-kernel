@@ -1,4 +1,4 @@
-name: k2
+name: ksu5
 on: workflow_dispatch
 jobs:
   b:
@@ -23,21 +23,36 @@ jobs:
         CL=$(dirname "$(dirname "$(find $HOME -type f -path '*/bin/clang' | head -1)")")
         echo CLANG_DIR=$CL
         "$CL/bin/clang" --version | head -3
-        cat "$CL/AndroidVersion.txt" || true
         echo "CLANG_DIR=$CL" >> $GITHUB_ENV
     - run: git clone --depth 1 https://github.com/SkipM4/android_kernel_huawei_allen a
     - run: |
         cd a
+        # KernelSU-Next dev 分支：纯 kprobe 方案，Kconfig 无 hook 选项，勿加 KSU_MANUAL_HOOK 等开关
+        curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/dev/kernel/setup.sh" | bash -s dev
+        echo "--- check ---"; ls drivers | grep -i ksu || true; grep -n kernelsu drivers/Makefile || true
+    - run: |
+        cd a
+        set -o pipefail
         export PATH="$CLANG_DIR/bin:$PATH"
         mkdir -p out
         M(){ make ARCH=arm64 O=$PWD/out LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CLANG_PREBUILTS_PATH="$CLANG_DIR/" LOCALVERSION= LD="$CLANG_DIR/bin/ld.lld --thinlto-jobs=2 --thinlto-cache-policy=cache_size_bytes=1g" "$@"; }
         M allen_relaxed_defconfig
         ./scripts/config --file out/.config -e KPROBES
+        ./scripts/config --file out/.config -e KPROBE_EVENTS
+        ./scripts/config --file out/.config -e KRETPROBES
         ./scripts/config --file out/.config -e MODULE_FORCE_LOAD
         ./scripts/config --file out/.config -d MODVERSIONS
+        ./scripts/config --file out/.config -e KSU
+        ./scripts/config --file out/.config -d HUAWEI_HIDESYMS
+        ./scripts/config --file out/.config -d HW_SLUB_SANITIZE
+        ./scripts/config --file out/.config -d HKIP_ATKINFO
+        ./scripts/config --file out/.config -d HW_KERNEL_STP
         M olddefconfig
-        grep -E 'CONFIG_KPROBES=|CONFIG_MODULE_SIG_FORCE|CONFIG_MODULE_FORCE_LOAD|CONFIG_MODVERSIONS' out/.config || true
-        M -j2 Image
+        echo "=== config check ==="
+        grep -E 'CONFIG_KSU|CONFIG_KPROBES=|CONFIG_KRETPROBES|CONFIG_EXT4_FS=|CONFIG_HUAWEI_HIDESYMS|CONFIG_HKIP_ATKINFO' out/.config || true
+        if ! grep -q '^CONFIG_KSU=y' out/.config; then echo "FATAL: KSU not enabled"; exit 4; fi
+        if ! grep -q '^CONFIG_KPROBES=y' out/.config; then echo "FATAL: KPROBES not enabled"; exit 5; fi
+        M -j2 Image 2>&1 | tail -150
     - uses: actions/upload-artifact@v4
       with:
         name: img
