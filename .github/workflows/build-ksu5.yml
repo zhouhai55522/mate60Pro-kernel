@@ -27,8 +27,23 @@ jobs:
     - run: git clone --depth 1 https://github.com/SkipM4/android_kernel_huawei_allen a
     - run: |
         cd a
-        # KernelSU-Next dev 分支：纯 kprobe 方案，Kconfig 无 hook 选项，勿加 KSU_MANUAL_HOOK 等开关
+        # KernelSU-Next dev 分支：纯 kprobe 方案，Kconfig 无 hook 选项
         curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/dev/kernel/setup.sh" | bash -s dev
+        echo "--- Huawei 5.10 API compat patches ---"
+        python3 - <<'PY'
+        from pathlib import Path
+        p = Path("KernelSU-Next/kernel/manager/pkg_observer.c")
+        s = p.read_text()
+        s = s.replace("#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)", "#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)")
+        p.write_text(s)
+        p = Path("KernelSU-Next/kernel/selinux/sepolicy.c")
+        s = p.read_text()
+        s = s.replace("ebitmap_init(&db->type_attr_map_array[value - 1]);", "ebitmap_init(&db->type_attr_map_array[value - 1], false);")
+        p.write_text(s)
+        print("patched: pkg_observer fsnotify guard + ebitmap_init 2-arg")
+        PY
+        grep -n "fsnotify_alloc_group" KernelSU-Next/kernel/manager/pkg_observer.c | head -3
+        grep -n "ebitmap_init(&db->type_attr_map_array" KernelSU-Next/kernel/selinux/sepolicy.c | head -3
         echo "--- check ---"; ls drivers | grep -i ksu || true; grep -n kernelsu drivers/Makefile || true
     - run: |
         cd a
