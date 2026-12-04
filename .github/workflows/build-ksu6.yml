@@ -1,0 +1,119 @@
+name: ksu6
+on: workflow_dispatch
+jobs:
+  b:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    steps:
+    - run: |
+        sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+        df -h
+    - run: sudo apt-get update && sudo apt-get install -y bc bison flex libssl-dev libelf-dev build-essential python3 git curl xz-utils gcc-aarch64-linux-gnu
+    - run: |
+        set -e
+        cd $HOME
+        ok=0
+        for U in \
+          https://github.com/Iceows/android_prebuilts_clang_host_linux-x86_clang-r416183b1/archive/refs/heads/main.tar.gz \
+          https://github.com/YangQi0408/clang-r416183b1/archive/refs/heads/main.tar.gz \
+          https://github.com/kindle4jerry/clang-r416183b1/archive/refs/heads/master.tar.gz ; do
+          if curl -fL -o c.tgz "$U"; then tar xzf c.tgz; ok=1; echo GOT $U; break; fi
+        done
+        [ $ok = 1 ] || { echo no-clang-source; exit 1; }
+        CL=$(dirname "$(dirname "$(find $HOME -type f -path '*/bin/clang' | head -1)")")
+        echo CLANG_DIR=$CL
+        "$CL/bin/clang" --version | head -3
+        echo "CLANG_DIR=$CL" >> $GITHUB_ENV
+    - run: git clone --depth 1 https://github.com/SkipM4/android_kernel_huawei_allen a
+    - run: |
+        cd a
+        # KernelSU v0.9.2 = manual hook 方案（华为内核不用 kprobe，避免开机循环）
+        git clone --depth 1 -b v0.9.2 https://github.com/tiann/KernelSU KernelSU
+        ln -sf ../KernelSU/kernel drivers/kernelsu
+        grep -q 'kernelsu' drivers/Makefile || echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
+        grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+        python3 - <<'PY'
+        from pathlib import Path
+        # Huawei 5.10 ebitmap_init has a second 'protectable' arg
+        p = Path("KernelSU/kernel/selinux/sepolicy.c")
+        s = p.read_text()
+        s = s.replace("ebitmap_init(&db->type_attr_map_array[value - 1]);",
+                      "ebitmap_init(&db->type_attr_map_array[value - 1], false);")
+        p.write_text(s)
+
+        def patch(path, anchor, insert):
+            p = Path(path); s = p.read_text()
+            if "CONFIG_KSU" in s and "ksu_handle" in s:
+                return
+            i = s.find(anchor)
+            assert i >= 0, path
+            pos = i + len(anchor)
+            p.write_text(s[:pos] + "\n" + insert + "\n" + s[pos:])
+
+        patch("fs/exec.c",
+        "static int do_execveat_common(int fd, struct filename *filename,\n\t\t\t      struct user_arg_ptr argv,\n\t\t\t      struct user_arg_ptr envp,\n\t\t\t      int flags)\n{",
+        """#ifdef CONFIG_KSU
+        extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr,
+                                       void *argv, void *envp, int *flags);
+        ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);
+#endif""")
+
+        patch("fs/open.c",
+        "long do_faccessat(int dfd, const char __user *filename, int mode, int flags)\n{",
+        """#ifdef CONFIG_KSU
+        extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user,
+                                        int *mode, int *flags);
+        ksu_handle_faccessat(&dfd, &filename, &mode, &flags);
+#endif""")
+
+        patch("fs/read_write.c",
+        "ssize_t vfs_read(struct file *file, char __user *buf, size_t count, loff_t *pos)\n{",
+        """#ifdef CONFIG_KSU
+        extern bool ksu_vfs_read_hook;
+        extern int ksu_handle_vfs_read(struct file **file_ptr, char __user **buf_ptr,
+                                       size_t *count_ptr, loff_t **pos);
+        if (unlikely(ksu_vfs_read_hook))
+            ksu_handle_vfs_read(&file, &buf, &count, &pos);
+#endif""")
+
+        patch("fs/stat.c",
+        "static int vfs_statx(int dfd, const char __user *filename, int flags,\n\t      struct kstat *stat, u32 request_mask)\n{",
+        """#ifdef CONFIG_KSU
+        extern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);
+        ksu_handle_stat(&dfd, &filename, &flags);
+#endif""")
+
+        patch("drivers/input/input.c",
+        "void input_event(struct input_dev *dev,\n\t\t unsigned int type, unsigned int code, int value)\n{",
+        """#ifdef CONFIG_KSU
+        extern int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *value);
+        ksu_handle_input_handle_event(&type, &code, &value);
+#endif""")
+        print("manual hook patches applied")
+        PY
+        grep -n "ksu_handle_execveat" fs/exec.c | head -3
+    - run: |
+        cd a
+        set -o pipefail
+        export PATH="$CLANG_DIR/bin:$PATH"
+        mkdir -p out
+        M(){ make ARCH=arm64 O=$PWD/out LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CLANG_PREBUILTS_PATH="$CLANG_DIR/" LOCALVERSION= LD="$CLANG_DIR/bin/ld.lld --thinlto-jobs=2 --thinlto-cache-policy=cache_size_bytes=1g" "$@"; }
+        M allen_relaxed_defconfig
+        ./scripts/config --file out/.config -d KPROBES
+        ./scripts/config --file out/.config -d KPROBE_EVENTS
+        ./scripts/config --file out/.config -d KRETPROBES
+        ./scripts/config --file out/.config -e KSU
+        ./scripts/config --file out/.config -d HUAWEI_HIDESYMS
+        ./scripts/config --file out/.config -d HW_SLUB_SANITIZE
+        ./scripts/config --file out/.config -d HKIP_ATKINFO
+        ./scripts/config --file out/.config -d HW_KERNEL_STP
+        M olddefconfig
+        echo "=== config check ==="
+        grep -E 'CONFIG_KSU|CONFIG_KPROBES|CONFIG_OVERLAY_FS|CONFIG_HUAWEI_HIDESYMS|CONFIG_HKIP_ATKINFO' out/.config || true
+        if ! grep -q '^CONFIG_KSU=y' out/.config; then echo "FATAL: KSU not enabled"; exit 4; fi
+        if grep -q '^CONFIG_KPROBES=y' out/.config; then echo "FATAL: KPROBES must be off for manual hook"; exit 5; fi
+        M -j2 Image 2>&1 | tail -150
+    - uses: actions/upload-artifact@v4
+      with:
+        name: img
+        path: a/out/arch/arm64/boot/Image
