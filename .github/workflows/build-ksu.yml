@@ -1,0 +1,69 @@
+name: ksu
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    steps:
+      - name: Free disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/lib/jvm || true
+          df -h
+      - name: Install deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev build-essential python3 git curl xz-utils gcc-aarch64-linux-gnu rsync
+      - name: Get clang r416183b1
+        run: |
+          set -e
+          ok=0
+          for U in https://github.com/Iceows/android_prebuilts_clang_host_linux-x86_clang-r416183b1/archive/refs/heads/main.tar.gz https://github.com/YangQi0408/clang-r416183b1/archive/refs/heads/main.tar.gz ; do
+            if curl -fL -o c.tgz "$U"; then tar xzf c.tgz; ok=1; break; fi
+          done
+          [ $ok = 1 ]
+          CL=$(dirname "$(dirname "$(find $PWD -type f -path '*/bin/clang' | head -1)")")
+          echo "CLANG_DIR=$CL" >> $GITHUB_ENV
+          "$CL/bin/clang" --version | head -2
+      - name: Kernel source + SukiSU integrate
+        run: |
+          set -e
+          git clone --depth 1 https://github.com/SkipM4/android_kernel_huawei_allen k
+          cd k
+          curl -LSs https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU-Ultra/main/kernel/setup.sh | bash -s builtin
+          ls drivers | grep -i ksu || true
+      - name: Configure
+        run: |
+          set -e
+          cd k
+          export PATH="$CLANG_DIR/bin:$PATH"
+          mkdir -p out
+          M(){ make ARCH=arm64 O=$PWD/out LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CLANG_PREBUILTS_PATH="$CLANG_DIR/" LOCALVERSION= LD="$CLANG_DIR/bin/ld.lld --thinlto-jobs=2" "$@"; }
+          M allen_relaxed_defconfig
+          C=./scripts/config
+          $C --file out/.config -e KPROBES
+          $C --file out/.config -e KRETPROBES
+          $C --file out/.config -e MODULE_FORCE_LOAD
+          $C --file out/.config -d MODVERSIONS
+          $C --file out/.config -e LTO_CLANG_THIN
+          $C --file out/.config -d LTO_CLANG_FULL
+          $C --file out/.config -e KSU
+          $C --file out/.config -e KSU_MANUAL_HOOK
+          $C --file out/.config -e KSU_TOOLKIT_SUPPORT
+          $C --file out/.config -e KSU_MULTI_MANAGER_SUPPORT
+          M olddefconfig
+          grep -E "CONFIG_KSU|CONFIG_KPROBES|CONFIG_LTO_CLANG" out/.config | head -40 || true
+      - name: Build Image
+        run: |
+          set -e
+          cd k
+          export PATH="$CLANG_DIR/bin:$PATH"
+          make ARCH=arm64 O=$PWD/out LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CLANG_PREBUILTS_PATH="$CLANG_DIR/" LOCALVERSION= LD="$CLANG_DIR/bin/ld.lld --thinlto-jobs=2" -j2 Image
+          ls -l out/arch/arm64/boot/Image
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: Image-ksu
+          path: |
+            k/out/arch/arm64/boot/Image
+            k/out/.config
+        if-no-files-found: error
