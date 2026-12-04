@@ -56,7 +56,7 @@ jobs:
         extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr,
                                        void *argv, void *envp, int *flags);
         ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);
-#endif""")
+        #endif""")
 
         patch("fs/open.c",
         "long do_faccessat(int dfd, const char __user *filename, int mode, int flags)\n{",
@@ -64,7 +64,7 @@ jobs:
         extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user,
                                         int *mode, int *flags);
         ksu_handle_faccessat(&dfd, &filename, &mode, &flags);
-#endif""")
+        #endif""")
 
         patch("fs/read_write.c",
         "ssize_t vfs_read(struct file *file, char __user *buf, size_t count, loff_t *pos)\n{",
@@ -74,21 +74,21 @@ jobs:
                                        size_t *count_ptr, loff_t **pos);
         if (unlikely(ksu_vfs_read_hook))
             ksu_handle_vfs_read(&file, &buf, &count, &pos);
-#endif""")
+        #endif""")
 
         patch("fs/stat.c",
         "static int vfs_statx(int dfd, const char __user *filename, int flags,\n\t      struct kstat *stat, u32 request_mask)\n{",
         """#ifdef CONFIG_KSU
         extern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);
         ksu_handle_stat(&dfd, &filename, &flags);
-#endif""")
+        #endif""")
 
         patch("drivers/input/input.c",
         "void input_event(struct input_dev *dev,\n\t\t unsigned int type, unsigned int code, int value)\n{",
         """#ifdef CONFIG_KSU
         extern int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *value);
         ksu_handle_input_handle_event(&type, &code, &value);
-#endif""")
+        #endif""")
         print("manual hook patches applied")
         PY
         grep -n "ksu_handle_execveat" fs/exec.c | head -3
