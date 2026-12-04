@@ -1,0 +1,44 @@
+name: k2
+on: workflow_dispatch
+jobs:
+  b:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    steps:
+    - run: |
+        sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+        df -h
+    - run: sudo apt-get update && sudo apt-get install -y bc bison flex libssl-dev libelf-dev build-essential python3 git curl xz-utils gcc-aarch64-linux-gnu
+    - run: |
+        set -e
+        cd $HOME
+        ok=0
+        for U in \
+          https://github.com/Iceows/android_prebuilts_clang_host_linux-x86_clang-r416183b1/archive/refs/heads/main.tar.gz \
+          https://github.com/YangQi0408/clang-r416183b1/archive/refs/heads/main.tar.gz \
+          https://github.com/kindle4jerry/clang-r416183b1/archive/refs/heads/master.tar.gz ; do
+          if curl -fL -o c.tgz "$U"; then tar xzf c.tgz; ok=1; echo GOT $U; break; fi
+        done
+        [ $ok = 1 ] || { echo no-clang-source; exit 1; }
+        CL=$(dirname "$(dirname "$(find $HOME -type f -path '*/bin/clang' | head -1)")")
+        echo CLANG_DIR=$CL
+        "$CL/bin/clang" --version | head -3
+        cat "$CL/AndroidVersion.txt" || true
+        echo "CLANG_DIR=$CL" >> $GITHUB_ENV
+    - run: git clone --depth 1 https://github.com/SkipM4/android_kernel_huawei_allen a
+    - run: |
+        cd a
+        export PATH="$CLANG_DIR/bin:$PATH"
+        mkdir -p out
+        M(){ make ARCH=arm64 O=$PWD/out LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- CLANG_PREBUILTS_PATH="$CLANG_DIR/" LOCALVERSION= LD="$CLANG_DIR/bin/ld.lld --thinlto-jobs=2 --thinlto-cache-policy=cache_size_bytes=1g" "$@"; }
+        M allen_relaxed_defconfig
+        ./scripts/config --file out/.config -e KPROBES
+        ./scripts/config --file out/.config -e MODULE_FORCE_LOAD
+        ./scripts/config --file out/.config -d MODVERSIONS
+        M olddefconfig
+        grep -E 'CONFIG_KPROBES=|CONFIG_MODULE_SIG_FORCE|CONFIG_MODULE_FORCE_LOAD|CONFIG_MODVERSIONS' out/.config || true
+        M -j2 Image
+    - uses: actions/upload-artifact@v4
+      with:
+        name: img
+        path: a/out/arch/arm64/boot/Image
