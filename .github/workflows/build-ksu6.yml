@@ -90,6 +90,7 @@ jobs:
         ksu_handle_input_handle_event(&type, &code, &value);
         #endif""")
         print("manual hook patches applied")
+        PY
         python3 - <<'PY'
         from pathlib import Path
         p = Path("platform_source/see/drivers/hhee/hkip/critdata.c")

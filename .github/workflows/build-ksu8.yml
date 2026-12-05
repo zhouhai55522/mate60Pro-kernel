@@ -41,6 +41,7 @@ jobs:
         s = s.replace("ebitmap_init(&db->type_attr_map_array[value - 1]);", "ebitmap_init(&db->type_attr_map_array[value - 1], false);")
         p.write_text(s)
         print("patched: pkg_observer fsnotify guard + ebitmap_init 2-arg")
+        PY
         python3 - <<'PY'
         from pathlib import Path
         p = Path("platform_source/see/drivers/hhee/hkip/critdata.c")
