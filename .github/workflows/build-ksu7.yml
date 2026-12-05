@@ -41,6 +41,14 @@ jobs:
         s = s.replace("ebitmap_init(&db->type_attr_map_array[value - 1]);", "ebitmap_init(&db->type_attr_map_array[value - 1], false);")
         p.write_text(s)
         print("patched: pkg_observer fsnotify guard + ebitmap_init 2-arg")
+        python3 - <<'PY'
+        from pathlib import Path
+        p = Path("platform_source/see/drivers/hhee/hkip/critdata.c")
+        s = p.read_text()
+        s = s.replace('pr_err("UID root escalation!\\n");\n\t\tBUG();', 'pr_alert("UID root escalation detected, but allowed.\\n");\n\t\treturn 0;')
+        s = s.replace('pr_err("GID root escalation!\\n");\n\t\tBUG();', 'pr_alert("GID root escalation detected, but allowed.\\n");\n\t\treturn 0;')
+        p.write_text(s)
+        print("hkip root BUG -> allowed")
         PY
         grep -n "fsnotify_alloc_group" KernelSU-Next/kernel/manager/pkg_observer.c | head -3
         grep -n "ebitmap_init(&db->type_attr_map_array" KernelSU-Next/kernel/selinux/sepolicy.c | head -3

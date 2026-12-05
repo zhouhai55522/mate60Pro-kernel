@@ -90,6 +90,14 @@ jobs:
         ksu_handle_input_handle_event(&type, &code, &value);
         #endif""")
         print("manual hook patches applied")
+        python3 - <<'PY'
+        from pathlib import Path
+        p = Path("platform_source/see/drivers/hhee/hkip/critdata.c")
+        s = p.read_text()
+        s = s.replace('pr_err("UID root escalation!\\n");\n\t\tBUG();', 'pr_alert("UID root escalation detected, but allowed.\\n");\n\t\treturn 0;')
+        s = s.replace('pr_err("GID root escalation!\\n");\n\t\tBUG();', 'pr_alert("GID root escalation detected, but allowed.\\n");\n\t\treturn 0;')
+        p.write_text(s)
+        print("hkip root BUG -> allowed")
         PY
         grep -n "ksu_handle_execveat" fs/exec.c | head -3
     - run: |
