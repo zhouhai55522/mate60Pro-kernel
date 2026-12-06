@@ -4,13 +4,9 @@
  * Physical read/write: manual page-table walk + vmap Device-nGnRnE
  * (bypasses L1/L2/SLC cache -> not detectable by user-space Flush+Reload).
  *
- * Interfaces:
- *   1) legacy /dev/rwmem ioctl  (kept for verification)
- *   2) prctl custom commands    (no device node, no fd)
+ * Interface: prctl custom commands only (no /dev node, no fd).
  */
 #include <linux/module.h>
-#include <linux/fs.h>
-#include <linux/miscdevice.h>
 #include <linux/uaccess.h>
 #include <linux/sched.h>
 #include <linux/pid.h>
@@ -21,20 +17,6 @@
 #include <linux/version.h>
 #include <asm/pgtable.h>
 #include <asm/page.h>
-
-#define DEV_NAME "rwmem"
-#define RW_MAGIC 'R'
-
-struct rw_req {
-	pid_t pid;
-	__u64 addr;
-	__u64 buf;
-	__u32 size;
-	__u32 is_write;
-};
-
-#define RW_READ  _IOWR(RW_MAGIC, 1, struct rw_req)
-#define RW_WRITE _IOWR(RW_MAGIC, 2, struct rw_req)
 
 /* prctl custom command interface (52pojie KPM convention) */
 struct rwmem_prctl_op {
@@ -252,68 +234,9 @@ long rwmem_prctl_dispatch(int option, unsigned long arg2)
 }
 EXPORT_SYMBOL(rwmem_prctl_dispatch);
 
-/* ---------------- legacy /dev/rwmem ioctl (verification only) ------------ */
-
-static long rw_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+static int __init rwmem_builtin_init(void)
 {
-	struct rw_req req;
-	void *kbuf;
-	int ret;
-
-	if (cmd != RW_READ && cmd != RW_WRITE)
-		return -ENOTTY;
-	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
-		return -EFAULT;
-	if (!req.size || req.size > 1024 * 1024)
-		return -EINVAL;
-
-	kbuf = kmalloc(req.size, GFP_KERNEL);
-	if (!kbuf)
-		return -ENOMEM;
-
-	if (cmd == RW_WRITE) {
-		if (copy_from_user(kbuf, (void __user *)req.buf, req.size)) {
-			kfree(kbuf);
-			return -EFAULT;
-		}
-		ret = rw_write_mem(req.pid, req.addr, kbuf, req.size);
-	} else {
-		ret = rw_read_mem(req.pid, req.addr, kbuf, req.size);
-		if (ret > 0 &&
-		    copy_to_user((void __user *)req.buf, kbuf, ret))
-			ret = -EFAULT;
-	}
-
-	kfree(kbuf);
-	return ret;
-}
-
-static const struct file_operations rw_fops = {
-	.owner = THIS_MODULE,
-	.unlocked_ioctl = rw_ioctl,
-};
-
-static struct miscdevice rw_misc = {
-	.minor = MISC_DYNAMIC_MINOR,
-	.name = DEV_NAME,
-	.fops = &rw_fops,
-};
-
-static int __init rw_init(void)
-{
-	int ret = misc_register(&rw_misc);
-	if (ret)
-		return ret;
-	pr_info("rwmem: Device-nGnRnE physical R/W driver loaded /dev/%s (prctl)\n", DEV_NAME);
+	pr_info("rwmem: Device-nGnRnE prctl-only physical R/W driver built-in\n");
 	return 0;
 }
-
-static void __exit rw_exit(void)
-{
-	misc_deregister(&rw_misc);
-}
-
-module_init(rw_init);
-module_exit(rw_exit);
-MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("Built-in Device-nGnRnE physical memory R/W driver");
+late_initcall(rwmem_builtin_init);
