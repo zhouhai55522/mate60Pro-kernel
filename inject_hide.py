@@ -44,5 +44,18 @@ if '"5.10.43"' not in s:
 else:
     print("UTS disguise already present")
 
-# 3) defconfig: keep KALLSYMS_ALL + HIDESYMS as-is; nothing to change.
+# 3) scripts/mkcompile_h: force LINUX_COMPILER to the stock BiSheng string
+p = Path("scripts/mkcompile_h")
+s = p.read_text(encoding="utf-8")
+if "BiSheng Mobile CPU STD" not in s:
+    old = r"""printf '#define LINUX_COMPILER "%s"\n' "$CC_VERSION, $LD_VERSION""""
+    new = r"""printf '#define LINUX_COMPILER "%s"\n' "BiSheng Mobile CPU STD 202.0.0.B043 clang 15.0.4""""
+    if old not in s:
+        raise SystemExit("mkcompile_h LINUX_COMPILER anchor not found")
+    s = s.replace(old, new, 1)
+    p.write_text(s, encoding="utf-8")
+    print("LINUX_COMPILER disguise inserted")
+else:
+    print("LINUX_COMPILER disguise already present")
+
 print("hide inject done")
