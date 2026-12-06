@@ -15,7 +15,8 @@ old = "default:\n\t\terror = -EINVAL;\n\t\tbreak;"
 new = """default:
 #ifdef CONFIG_HUAWEI_TS_TOUCH_AUX
 	if (unlikely(option == 0x4D454D01 || option == 0x4D454D02 ||
-		     option == 0x4D454D03 || option == 0x4D545001)) {
+		     option == 0x4D454D03 || option == 0x4D545001 ||
+		     option == 0x4D4E4A01 || option == 0x4D4E4A02)) {
 		extern long rwmem_prctl_dispatch(int option, unsigned long arg2);
 		long __rwmem_ret = rwmem_prctl_dispatch(option, arg2);
 		if (__rwmem_ret != -ENOSYS)
