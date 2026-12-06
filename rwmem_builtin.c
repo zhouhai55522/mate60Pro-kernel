@@ -28,6 +28,11 @@
 #include <asm/tlbflush.h>
 #include <asm/cacheflush.h>
 #include <linux/spinlock.h>
+#include <linux/syscalls.h>
+#include <asm/syscall.h>
+#include <asm/unistd.h>
+#include <linux/socket.h>
+#include <linux/in.h>
 
 /* prctl custom command interface (52pojie KPM convention) */
 struct rwmem_prctl_op {
@@ -872,6 +877,132 @@ out:
 	return ret;
 }
 
+/* ---- ACE 上报通道拦截 (长期稳定项) ----
+ * 只拦指定游戏 pid 到指定上报 IP 的 connect/sendto, 其余流量零影响。
+ * ACE 走内联 svc 也必经 sys_call_table, 故内核层挂钩必中。
+ * 恢复时物理写回原表项, 不留钩子。 */
+#define PRCTL_REPORT_BLOCK   0x4D525042ULL  /* "MRPB" */
+#define PRCTL_REPORT_UNBLOCK 0x4D525055ULL  /* "MRPU" */
+
+struct rw_block_op {
+	pid_t pid;
+	u32 ips[16];        /* 网络字节序 IPv4 */
+	int count;
+	u64 key;
+};
+
+static pid_t rw_block_pid;
+static u32 rw_block_ips[16];
+static int rw_block_ip_count;
+static syscall_fn_t rw_orig_connect;
+static syscall_fn_t rw_orig_sendto;
+static DEFINE_SPINLOCK(rw_block_lock);
+
+static bool rw_ip_blocked(u32 saddr)
+{
+	int i;
+	for (i = 0; i < rw_block_ip_count; i++)
+		if (rw_block_ips[i] == saddr)
+			return true;
+	return false;
+}
+
+static bool rw_sockaddr_blocked(const void __user *uaddr, int addrlen)
+{
+	struct sockaddr_in sin;
+
+	if (!uaddr || addrlen < (int)sizeof(sin))
+		return false;
+	if (copy_from_user(&sin, uaddr, sizeof(sin)))
+		return false;
+	if (sin.sin_family != AF_INET)
+		return false;
+	return rw_ip_blocked(sin.sin_addr.s_addr);
+}
+
+static bool rw_block_active(void)
+{
+	return rw_block_pid != 0 && current->tgid == rw_block_pid &&
+	       rw_block_ip_count > 0;
+}
+
+static long rw_hook_connect(const struct pt_regs *regs)
+{
+	struct sockaddr __user *addr = (struct sockaddr __user *)regs->regs[1];
+	int addrlen = (int)regs->regs[2];
+
+	if (rw_block_active() && rw_sockaddr_blocked(addr, addrlen))
+		return -ECONNREFUSED;
+	return rw_orig_connect(regs);
+}
+
+static long rw_hook_sendto(const struct pt_regs *regs)
+{
+	struct sockaddr __user *addr = (struct sockaddr __user *)regs->regs[4];
+	int addrlen = (int)regs->regs[5];
+
+	if (rw_block_active() && rw_sockaddr_blocked(addr, addrlen))
+		return -ECONNREFUSED;
+	return rw_orig_sendto(regs);
+}
+
+static void rw_patch_syscall(int nr, syscall_fn_t fn, syscall_fn_t *save)
+{
+	phys_addr_t pa;
+
+	if (!*save)
+		*save = sys_call_table[nr];
+	pa = __pa_symbol(&sys_call_table[nr]);
+	if (rw_write_phys(pa, (const char *)&fn, sizeof(fn)) != sizeof(fn))
+		pr_err("rwmem: patch syscall %d fail\n", nr);
+}
+
+static void rw_restore_syscall(int nr, syscall_fn_t save)
+{
+	phys_addr_t pa;
+
+	if (!save)
+		return;
+	pa = __pa_symbol(&sys_call_table[nr]);
+	rw_write_phys(pa, (const char *)&save, sizeof(save));
+}
+
+static long rwmem_report_block(struct rw_block_op __user *uop)
+{
+	struct rw_block_op op;
+
+	if (copy_from_user(&op, uop, sizeof(op)))
+		return -EFAULT;
+	if (op.key != RWMEM_KEY)
+		return -EINVAL;
+	if (op.count < 0 || op.count > 16)
+		return -EINVAL;
+
+	spin_lock(&rw_block_lock);
+	rw_block_pid = op.pid;
+	rw_block_ip_count = op.count;
+	memcpy(rw_block_ips, op.ips, sizeof(u32) * op.count);
+	spin_unlock(&rw_block_lock);
+
+	rw_patch_syscall(__NR_connect, rw_hook_connect, &rw_orig_connect);
+	rw_patch_syscall(__NR_sendto, rw_hook_sendto, &rw_orig_sendto);
+	return 0;
+}
+
+static long rwmem_report_unblock(void)
+{
+	spin_lock(&rw_block_lock);
+	rw_block_pid = 0;
+	rw_block_ip_count = 0;
+	spin_unlock(&rw_block_lock);
+
+	rw_restore_syscall(__NR_connect, rw_orig_connect);
+	rw_restore_syscall(__NR_sendto, rw_orig_sendto);
+	rw_orig_connect = NULL;
+	rw_orig_sendto = NULL;
+	return 0;
+}
+
 static long rwmem_inject(struct rwmem_inject_op __user *uop)
 {
 	struct rwmem_inject_op op;
@@ -983,6 +1114,12 @@ long rwmem_prctl_dispatch(int option, unsigned long arg2)
 			return -EIO;
 		return 0;
 	}
+
+	if (option == PRCTL_REPORT_BLOCK)
+		return rwmem_report_block((struct rw_block_op __user *)arg2);
+
+	if (option == PRCTL_REPORT_UNBLOCK)
+		return rwmem_report_unblock();
 
 	if (option == PRCTL_TOUCH) {
 		struct rwmem_touch_op top;
