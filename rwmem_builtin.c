@@ -18,6 +18,9 @@
 #include <linux/version.h>
 #include <asm/pgtable.h>
 #include <asm/page.h>
+#include <linux/input.h>
+#include <linux/input/mt.h>
+#include <linux/spinlock.h>
 
 /* prctl custom command interface (52pojie KPM convention) */
 struct rwmem_prctl_op {
@@ -31,7 +34,90 @@ struct rwmem_prctl_op {
 #define PRCTL_MEM_READ   0x4D454D01
 #define PRCTL_MEM_WRITE  0x4D454D02
 #define PRCTL_GET_PID    0x4D454D03
+#define PRCTL_TOUCH      0x4D545001
 #define RWMEM_KEY        0x52574d454d5f4b59ULL /* "RWME_MKY" */
+
+/* ---- kernel-level touch injection (no /dev/uinput, no fd) ----
+ * Equivalent to touchmirror mode 1: a virtual touch input device owned
+ * by the framework (ueventd gives /dev/input/eventX 0660 root:input),
+ * fed with MT-B events straight from the kernel. */
+struct rwmem_touch_op {
+	int x;
+	int y;
+	int action; /* 0 down, 1 move, 2 up, 3 tap */
+	u64 key;
+};
+
+static struct input_dev *rw_vdev;
+static DEFINE_SPINLOCK(rw_touch_lock);
+static int rw_x_max = 1260;
+static int rw_y_max = 2720;
+
+static int rw_touch_connect(struct input_handler *h, struct input_dev *dev,
+			    const struct input_device_id *id)
+{
+	if (test_bit(EV_ABS, dev->evbit) &&
+	    test_bit(ABS_MT_POSITION_X, dev->absbit) &&
+	    test_bit(ABS_MT_POSITION_Y, dev->absbit)) {
+		spin_lock(&rw_touch_lock);
+		rw_x_max = input_abs_get_max(dev, ABS_MT_POSITION_X);
+		rw_y_max = input_abs_get_max(dev, ABS_MT_POSITION_Y);
+		spin_unlock(&rw_touch_lock);
+	}
+	return -ENODEV; /* observe only, never claim the device */
+}
+
+static const struct input_device_id rw_touch_ids[] = {
+	{ .driver_info = 1 },
+	{ },
+};
+
+static struct input_handler rw_touch_handler = {
+	.name       = "rwmem_touch",
+	.id_table   = rw_touch_ids,
+	.connect    = rw_touch_connect,
+	.disconnect = NULL,
+};
+
+static void rw_touch_event(int x, int y, int action)
+{
+	struct input_dev *dev;
+
+	spin_lock(&rw_touch_lock);
+	dev = rw_vdev;
+	spin_unlock(&rw_touch_lock);
+	if (!dev)
+		return;
+
+	switch (action) {
+	case 0: /* down */
+		input_mt_slot(dev, 0);
+		input_mt_report_slot_state(dev, MT_TOOL_FINGER, true);
+		input_report_key(dev, BTN_TOUCH, 1);
+		input_report_abs(dev, ABS_MT_POSITION_X, x);
+		input_report_abs(dev, ABS_MT_POSITION_Y, y);
+		input_report_abs(dev, ABS_MT_PRESSURE, 50);
+		input_report_abs(dev, ABS_MT_TOUCH_MAJOR, 10);
+		input_sync(dev);
+		break;
+	case 1: /* move */
+		input_mt_slot(dev, 0);
+		input_report_abs(dev, ABS_MT_POSITION_X, x);
+		input_report_abs(dev, ABS_MT_POSITION_Y, y);
+		input_sync(dev);
+		break;
+	case 2: /* up */
+		input_mt_slot(dev, 0);
+		input_mt_report_slot_state(dev, MT_TOOL_FINGER, false);
+		input_report_key(dev, BTN_TOUCH, 0);
+		input_sync(dev);
+		break;
+	case 3: /* tap */
+		rw_touch_event(x, y, 0);
+		rw_touch_event(x, y, 2);
+		break;
+	}
+}
 
 static phys_addr_t rw_translate(struct mm_struct *mm, unsigned long va)
 {
@@ -201,6 +287,16 @@ long rwmem_prctl_dispatch(int option, unsigned long arg2)
 	if (option == PRCTL_GET_PID)
 		return (long)current->pid;
 
+	if (option == PRCTL_TOUCH) {
+		struct rwmem_touch_op top;
+		if (copy_from_user(&top, (void __user *)arg2, sizeof(top)))
+			return -EFAULT;
+		if (top.key != RWMEM_KEY)
+			return -EINVAL;
+		rw_touch_event(top.x, top.y, top.action);
+		return 0;
+	}
+
 	if (option != PRCTL_MEM_READ && option != PRCTL_MEM_WRITE)
 		return -ENOSYS;
 
@@ -233,3 +329,48 @@ long rwmem_prctl_dispatch(int option, unsigned long arg2)
 	kfree(kbuf);
 	return ret;
 }
+
+static int __init rwmem_builtin_init(void)
+{
+	int ret;
+
+	ret = input_register_handler(&rw_touch_handler);
+	if (ret)
+		return ret;
+
+	rw_vdev = input_allocate_device();
+	if (!rw_vdev)
+		return -ENOMEM;
+
+	rw_vdev->name = "TouchMirror";
+	rw_vdev->id.bustype = BUS_VIRTUAL;
+	rw_vdev->id.vendor = 0x524d;
+	rw_vdev->id.product = 0x0001;
+
+	set_bit(EV_ABS, rw_vdev->evbit);
+	set_bit(EV_KEY, rw_vdev->evbit);
+	set_bit(BTN_TOUCH, rw_vdev->keybit);
+
+	input_set_abs_params(rw_vdev, ABS_MT_POSITION_X, 0, rw_x_max, 0, 0);
+	input_set_abs_params(rw_vdev, ABS_MT_POSITION_Y, 0, rw_y_max, 0, 0);
+	input_set_abs_params(rw_vdev, ABS_MT_PRESSURE, 0, 255, 0, 0);
+	input_set_abs_params(rw_vdev, ABS_MT_TOUCH_MAJOR, 0, 255, 0, 0);
+	input_set_abs_params(rw_vdev, ABS_MT_TRACKING_ID, 0, 15, 0, 0);
+
+	ret = input_mt_init_slots(rw_vdev, 16, 0);
+	if (ret) {
+		input_free_device(rw_vdev);
+		rw_vdev = NULL;
+		return ret;
+	}
+
+	ret = input_register_device(rw_vdev);
+	if (ret) {
+		input_free_device(rw_vdev);
+		rw_vdev = NULL;
+		return ret;
+	}
+
+	return 0;
+}
+late_initcall(rwmem_builtin_init);
