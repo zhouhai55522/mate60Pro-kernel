@@ -320,11 +320,11 @@ static unsigned long rw_sign_user_lr(struct task_struct *tsk, unsigned long lr)
 	return lr;
 }
 
-/* ---- B方案: GOT 劫持 stub (不碰 PC, 不碰 PAC) ----
- * 原理: 找目标进程某个高频调用的 GOT 表项 (默认 __android_log_print),
- * 改成指向注入 stub。stub 在目标进程内: 先 dlopen 寄生 so, 再把 GOT 改回
- * 原函数并跳过去。游戏正常运行到该调用时自然执行, 全程无 PC 劫持。
- * stub 通过内核在目标栈上方 mmap 一块 RWX (用页表直接映射)。
+/* ---- B方案: 内核注入 stub (无 ptrace, 无 PAC 签名) ----
+ * 内核直接改目标线程 PC 跳到远程映射的 stub: 保存 x0-x18/x19/x29/x30
+ * -> dlopen 寄生 so -> 恢复全部寄存器 -> br x17 跳回原始 PC。
+ * x30 不参与跳转, 无 PAC 认证问题; 原始 PC 无签名, br 安全。
+ * stub 放在远程页表直映的用户 RWX 页, 不建 VMA, maps 不可见。
  */
 struct rwmem_inject2_op {
 	pid_t pid;
@@ -334,27 +334,31 @@ struct rwmem_inject2_op {
 	u64 key;
 };
 
-/* 目标 mm 中找空闲 VA (从 mmap_base 向下找 1 页未映射) */
+/* 目标 mm 中找一块 0x10000 的空闲 VA (高地址区, 不建 VMA, maps 不可见) */
 static unsigned long rw_find_free_va(struct mm_struct *mm)
 {
 	struct vm_area_struct *vma;
-	unsigned long va = 0x7000000000ULL;
+	unsigned long cand = 0x6f00000000ULL;
 
 	for (vma = mm->mmap; vma; vma = vma->vm_next) {
-		if (vma->vm_start > 0x7000000000ULL)
-			break;
-		if (vma->vm_start > va)
-			va = vma->vm_start;
+		if (vma->vm_end <= cand)
+			continue;
+		if (vma->vm_start >= cand + 0x10000)
+			return cand;                    /* gap before this vma */
+		cand = (vma->vm_end + 0xfff) & ~0xfffUL; /* move past it */
+		if (cand < vma->vm_end)
+			return 0;                        /* overflow */
 	}
-	return va + 0x10000;  /* 最后一个映射之后 */
+	return cand;
 }
 
-/* 在目标 mm 页表中把 VA 映射到新物理页 (RWX) */
+/* 在目标 mm 页表中把 VA 映射到新物理页 (用户 RWX, 内核侧写码/写数据) */
 static unsigned long rw_map_remote(struct mm_struct *mm, unsigned long va)
 {
 	struct page *page;
 	phys_addr_t pa;
 	pgd_t *pgd; p4d_t *p4d; pud_t *pud; pmd_t *pmd; pte_t *pte;
+	pgprot_t prot;
 
 	page = alloc_page(GFP_KERNEL);
 	if (!page)
@@ -363,28 +367,33 @@ static unsigned long rw_map_remote(struct mm_struct *mm, unsigned long va)
 
 	pgd = pgd_offset(mm, va);
 	if (pgd_none(*pgd) || pgd_bad(*pgd))
-		return 0;
+		goto err_page;
 	p4d = p4d_alloc(mm, pgd, va);
 	if (!p4d)
-		return 0;
+		goto err_page;
 	pud = pud_alloc(mm, p4d, va);
 	if (!pud)
-		return 0;
+		goto err_page;
 	pmd = pmd_alloc(mm, pud, va);
 	if (!pmd)
-		return 0;
+		goto err_page;
 	pte = pte_alloc_map(mm, pmd, va);
 	if (!pte)
-		return 0;
+		goto err_page;
 	if (pte_present(*pte)) {
 		pte_unmap(pte);
-		return 0;  /* 已映射 */
+		goto err_page;  /* 已映射 */
 	}
 
-	set_pte(pte, pfn_pte(pa >> PAGE_SHIFT, PAGE_KERNEL_EXEC));
-	flush_tlb_page(find_vma(mm, va), va);
+	/* 用户态 RWX: 可执行(UXN=0)+可写(PTE_WRITE), PXN 禁止内核执行 */
+	prot = __pgprot(pgprot_val(PAGE_SHARED_EXEC) | PTE_WRITE | PTE_DIRTY);
+	set_pte(pte, pfn_pte(pa >> PAGE_SHIFT, prot));
 	pte_unmap(pte);
+	flush_tlb_mm_range(mm, va, va + PAGE_SIZE, PAGE_SHIFT, false);
 	return va;
+err_page:
+	__free_page(page);
+	return 0;
 }
 
 /*
@@ -409,10 +418,12 @@ static const u32 rw_stub_code[] = {
 	0xD61F0040, /* br  x2       */
 };
 
-/* 构造 stub 机器码: 保存现场 -> dlopen -> 恢复现场 -> br x30
- * br x30 不验证 PAC; x30 是线程原有签名值, 全程无 PC 劫持签名问题 */
+/* 构造 stub 机器码: 保存现场 -> dlopen -> 恢复现场 -> br x17(原始 PC)
+ * 原始 PC 不是签名值, br 直接跳回中断点; x30 原样恢复给被中断函数。
+ * x17 被当作跳板 (中断现场 x17 被覆盖, 概率极低) */
 static int rw_build_stub(u32 *code, unsigned long save_area,
-			 unsigned long path, unsigned long dlopen_slot)
+			 unsigned long path, unsigned long dlopen_slot,
+			 unsigned long pc_slot)
 {
 	int i = 0;
 	static const u8 regs[20] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,30};
@@ -442,7 +453,7 @@ static int rw_build_stub(u32 *code, unsigned long save_area,
 	code[i++] = 0xF2E00000u | 0u | (((path >> 48) & 0xFFFFu) << 5);
 	/* x1 = 2 (RTLD_NOW) */
 	code[i++] = 0xD2800041u;
-	/* x2 = &dlopen_slot; 先 x2 = dlopen_slot, 再 ldr x2,[x2] */
+	/* x2 = dlopen_slot; ldr x2,[x2] */
 	code[i++] = 0xD2800000u | 2u | (((dlopen_slot >> 0) & 0xFFFFu) << 5);
 	code[i++] = 0xF2A00000u | 2u | (((dlopen_slot >> 16) & 0xFFFFu) << 5);
 	code[i++] = 0xF2C00000u | 2u | (((dlopen_slot >> 32) & 0xFFFFu) << 5);
@@ -461,8 +472,14 @@ static int rw_build_stub(u32 *code, unsigned long save_area,
 	/* 恢复 x19 (从 [x19,#176] 读原值到 x20, 再 mov x19,x20) */
 	code[i++] = 0xF9400000u | ((176u / 8u) << 10) | (19u << 5) | 20u;
 	code[i++] = 0xAA1403F3u; /* mov x19, x20 */
-	/* br x30 (不验证 PAC) */
-	code[i++] = 0xD61F03C0u;
+
+	/* x17 = pc_slot; ldr x17,[x17]; br x17 (跳回中断点) */
+	code[i++] = 0xD2800000u | 17u | (((pc_slot >> 0) & 0xFFFFu) << 5);
+	code[i++] = 0xF2A00000u | 17u | (((pc_slot >> 16) & 0xFFFFu) << 5);
+	code[i++] = 0xF2C00000u | 17u | (((pc_slot >> 32) & 0xFFFFu) << 5);
+	code[i++] = 0xF2E00000u | 17u | (((pc_slot >> 48) & 0xFFFFu) << 5);
+	code[i++] = 0xF9400231u; /* ldr x17, [x17] */
+	code[i++] = 0xD61F0220u; /* br x17 */
 	return i;
 }
 
@@ -474,7 +491,8 @@ static long rwmem_inject2(struct rwmem_inject2_op __user *uop)
 	struct pid *p;
 	struct pt_regs *regs;
 	unsigned long dlopen_addr, libdl_base, libc_base, va;
-	unsigned long save_area, path_va, slot_va;
+	unsigned long save_area, path_va, slot_va, pc_slot;
+	unsigned long orig_pc;
 	u32 *stub;
 	int n, ret = -EINVAL;
 
@@ -512,14 +530,15 @@ static long rwmem_inject2(struct rwmem_inject2_op __user *uop)
 		return -ENOMEM;
 	}
 
-	save_area = va + 0x400;   /* stub 代码区后 */
+	save_area = va + 0x400;   /* stub 代码区后: 寄存器保存区 */
 	path_va   = va + 0x600;
-	slot_va   = va + 0x700;
+	slot_va   = va + 0x700;   /* dlopen 指针 */
+	pc_slot   = va + 0x710;   /* 原始 PC (中断点, 无 PAC 签名) */
 
 	/* 写 stub */
 	{
 		u32 code[128] = {0};
-		int cnt = rw_build_stub(code, save_area, path_va, slot_va);
+		int cnt = rw_build_stub(code, save_area, path_va, slot_va, pc_slot);
 		unsigned long pa;
 		for (n = 0; n < cnt; n++) {
 			u32 word = code[n];
@@ -552,14 +571,22 @@ static long rwmem_inject2(struct rwmem_inject2_op __user *uop)
 			{ ret = -EIO; goto out; }
 	}
 
-	/* 停线程, 改 PC 到 stub (x30 不动), 继续 */
+	/* 停线程, 读原始 PC 写入 stub 数据区, 再改 PC 到 stub, 继续 */
 	regs = task_pt_regs(task);
 	if (!regs) { ret = -EIO; goto out; }
 
 	send_sig(SIGSTOP, task, 0);
 	schedule_timeout_uninterruptible(msecs_to_jiffies(50));
 
-	regs->pc = va;   /* stub 入口, 无 PAC 签名问题 */
+	orig_pc = regs->pc;   /* 中断点 (无 PAC 签名), 回跳目标 */
+	{
+		unsigned long pa = rw_translate(mm, pc_slot);
+		if (!pa) { ret = -EIO; goto out; }
+		if (rw_write_phys(pa, (const char *)&orig_pc, 8) != 8)
+			{ ret = -EIO; goto out; }
+	}
+
+	regs->pc = va;   /* stub 入口 */
 
 	send_sig(SIGCONT, task, 0);
 	ret = 0;
