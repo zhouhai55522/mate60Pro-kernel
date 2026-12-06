@@ -420,7 +420,8 @@ static const u32 rw_stub_code[] = {
 
 /* 构造 stub 机器码: 保存现场 -> dlopen -> 恢复现场 -> br x17(原始 PC)
  * 原始 PC 不是签名值, br 直接跳回中断点; x30 原样恢复给被中断函数。
- * x17 被当作跳板 (中断现场 x17 被覆盖, 概率极低) */
+ * x19/x20 原值先压栈保存 (stp pre-index), 用 x19 当保存区基址,
+ * 结束后 ldp 恢复; 所有固定指令编码已用 NDK 汇编器核对。 */
 static int rw_build_stub(u32 *code, unsigned long save_area,
 			 unsigned long path, unsigned long dlopen_slot,
 			 unsigned long pc_slot)
@@ -428,6 +429,9 @@ static int rw_build_stub(u32 *code, unsigned long save_area,
 	int i = 0;
 	static const u8 regs[20] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,30};
 	int k;
+
+	/* 原 x19,x20 压栈 (sp -= 16), 之后 x19 可安全当基址 */
+	code[i++] = 0xA9BF53F3u; /* stp x19, x20, [sp, #-16]! */
 
 	/* x19 = save_area */
 	code[i++] = 0xD2800000u | 19u | (((save_area >> 0) & 0xFFFFu) << 5);
@@ -441,10 +445,8 @@ static int rw_build_stub(u32 *code, unsigned long save_area,
 		code[i++] = 0xA9000000u | (imm7 << 15) |
 			    ((u32)regs[k+1] << 10) | (19u << 5) | regs[k];
 	}
-	/* 保存 x29 -> [x19, #168]; 原 x19 先挪到 x20 再存 [x19, #176] */
-	code[i++] = 0xAA1303F4u; /* mov x20, x19 */
+	/* 保存 x29 -> [x19, #168] */
 	code[i++] = 0xF9000000u | ((168u / 8u) << 10) | (19u << 5) | 29u;
-	code[i++] = 0xF9000000u | ((176u / 8u) << 10) | (19u << 5) | 20u;
 
 	/* x0 = path */
 	code[i++] = 0xD2800000u | 0u | (((path >> 0) & 0xFFFFu) << 5);
@@ -469,9 +471,8 @@ static int rw_build_stub(u32 *code, unsigned long save_area,
 	}
 	/* 恢复 x29 */
 	code[i++] = 0xF9400000u | ((168u / 8u) << 10) | (19u << 5) | 29u;
-	/* 恢复 x19 (从 [x19,#176] 读原值到 x20, 再 mov x19,x20) */
-	code[i++] = 0xF9400000u | ((176u / 8u) << 10) | (19u << 5) | 20u;
-	code[i++] = 0xAA1403F3u; /* mov x19, x20 */
+	/* 恢复原 x19,x20 并还原 sp */
+	code[i++] = 0xA8C153F3u; /* ldp x19, x20, [sp], #16 */
 
 	/* x17 = pc_slot; ldr x17,[x17]; br x17 (跳回中断点) */
 	code[i++] = 0xD2800000u | 17u | (((pc_slot >> 0) & 0xFFFFu) << 5);
