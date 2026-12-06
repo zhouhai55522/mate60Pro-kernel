@@ -45,6 +45,7 @@ struct rwmem_prctl_op {
 #define PRCTL_INJECT     0x4D4E4A01  /* 内核注入: 无 ptrace, PAC 签名 */
 #define PRCTL_INJECT2    0x4D4E4A02  /* B方案: SIGSTOP + PC 劫持 stub */
 #define PRCTL_INJECT3    0x4D4E4A03  /* GOT劫持: 不 SIGSTOP, 不碰 PC */
+#define PRCTL_GOT_HEAL   0x4D4E4A04  /* 蹦床调用: 内核物理写恢复 GOT 槽 */
 #define RWMEM_KEY        0x52574d454d5f4b59ULL /* "RWME_MKY" */
 
 /* ---- kernel-level touch injection (no /dev/uinput, no fd) ----
@@ -522,10 +523,11 @@ static int rw_build_stub(u32 *code, unsigned long save_area,
 
 /* GOT 蹦床: 由游戏正常调用流经 PLT->GOT 进入, 无 SIGSTOP 无 PC 劫持。
  * 进入时 x0-x7=原函数参数, x30=调用者返回地址(无 PAC)。
- * 栈上开保存区 -> 一次性 dlopen -> 恢复现场 -> br x17 尾跳原函数。 */
+ * 栈上开保存区 -> 一次性 dlopen -> prctl 让内核自愈 GOT 槽 -> 恢复现场
+ * -> br x17 尾跳原函数。自愈后槽内恢复原值, 静态痕迹归零。 */
 static int rw_build_got_stub(u32 *code, unsigned long path,
 			     unsigned long dlopen_slot, unsigned long orig_slot,
-			     unsigned long flag_slot)
+			     unsigned long flag_slot, unsigned long heal_slot)
 {
 	int i = 0;
 	static const u8 regs[20] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,30};
@@ -542,13 +544,13 @@ static int rw_build_got_stub(u32 *code, unsigned long path,
 	}
 	code[i++] = 0xF900567Du; /* str x29, [x19, #168] */
 
-	/* x0 = &flag; ldr w1,[x0]; cbnz w1,skip (偏移固定14条) */
+	/* x0 = &flag; ldr w1,[x0]; cbnz w1,skip (偏移固定24条) */
 	code[i++] = 0xD2800000u | 0u | (((flag_slot >> 0) & 0xFFFFu) << 5);
 	code[i++] = 0xF2A00000u | 0u | (((flag_slot >> 16) & 0xFFFFu) << 5);
 	code[i++] = 0xF2C00000u | 0u | (((flag_slot >> 32) & 0xFFFFu) << 5);
 	code[i++] = 0xF2E00000u | 0u | (((flag_slot >> 48) & 0xFFFFu) << 5);
 	code[i++] = 0xB9400001u; /* ldr w1, [x0] */
-	code[i++] = 0x350001C1u; /* cbnz w1, skip */
+	code[i++] = 0x35000301u; /* cbnz w1, skip (imm19=24) */
 	code[i++] = 0x52800042u; /* mov w2, #1 */
 	code[i++] = 0xB9000002u; /* str w2, [x0] (先置位防重入) */
 
@@ -566,6 +568,18 @@ static int rw_build_got_stub(u32 *code, unsigned long path,
 	code[i++] = 0xF2E00000u | 2u | (((dlopen_slot >> 48) & 0xFFFFu) << 5);
 	code[i++] = 0xF9400042u; /* ldr x2, [x2] */
 	code[i++] = 0xD63F0040u; /* blr x2 */
+
+	/* prctl(PRCTL_GOT_HEAL=0x4D4E4A04, &heal_slot) — 内核物理写恢复 GOT 槽 */
+	code[i++] = 0xD2894080u; /* mov x0, #0x4A04 */
+	code[i++] = 0xF2A9A9C0u; /* movk x0, #0x4D4E, lsl #16 */
+	code[i++] = 0xF2C00000u; /* movk x0, #0, lsl #32 */
+	code[i++] = 0xF2E00000u; /* movk x0, #0, lsl #48 */
+	code[i++] = 0xD2800000u | 1u | (((heal_slot >> 0) & 0xFFFFu) << 5);
+	code[i++] = 0xF2A00000u | 1u | (((heal_slot >> 16) & 0xFFFFu) << 5);
+	code[i++] = 0xF2C00000u | 1u | (((heal_slot >> 32) & 0xFFFFu) << 5);
+	code[i++] = 0xF2E00000u | 1u | (((heal_slot >> 48) & 0xFFFFu) << 5);
+	code[i++] = 0xD28014E8u; /* mov x8, #167 (__NR_prctl) */
+	code[i++] = 0xD4000001u; /* svc #0 */
 
 	/* skip: 恢复现场 */
 	for (k = 0; k < 20; k += 2) {
@@ -747,7 +761,7 @@ static long rwmem_got_inject(struct rwmem_got_op __user *uop)
 	struct mm_struct *mm;
 	struct pid *p;
 	unsigned long libdl_base, dlopen_addr, va;
-	unsigned long path_va, slot_va, orig_slot, flag_slot;
+	unsigned long path_va, slot_va, orig_slot, flag_slot, heal_slot;
 	unsigned long pa;
 	u32 code[160] = {0};
 	int n, cnt, ret = -EINVAL;
@@ -788,8 +802,9 @@ static long rwmem_got_inject(struct rwmem_got_op __user *uop)
 	slot_va   = va + 0x700;   /* dlopen 指针 */
 	orig_slot = va + 0x710;   /* 原函数指针 */
 	flag_slot = va + 0x718;   /* done 标志 */
+	heal_slot = va + 0x720;   /* 自愈数据: [slot_va][orig_va] */
 
-	cnt = rw_build_got_stub(code, path_va, slot_va, orig_slot, flag_slot);
+	cnt = rw_build_got_stub(code, path_va, slot_va, orig_slot, flag_slot, heal_slot);
 	for (n = 0; n < cnt; n++) {
 		u32 word = code[n];
 		int b;
@@ -830,6 +845,13 @@ static long rwmem_got_inject(struct rwmem_got_op __user *uop)
 		pa = rw_translate(mm, flag_slot);
 		if (!pa) { ret = -EIO; goto out; }
 		if (rw_write_phys(pa, (const char *)&v, 4) != 4) { ret = -EIO; goto out; }
+	}
+	/* 自愈数据: heal_slot = [slot_va][orig_va], 蹦床 dlopen 后 prctl 触发恢复 */
+	{
+		u64 v[2] = { op.slot_va, op.orig_va };
+		pa = rw_translate(mm, heal_slot);
+		if (!pa) { ret = -EIO; goto out; }
+		if (rw_write_phys(pa, (const char *)v, 16) != 16) { ret = -EIO; goto out; }
 	}
 
 	/* 代码页刷 dcache/icache (GOT 数据写走普通缓存, 无需额外 flush) */
@@ -948,6 +970,19 @@ long rwmem_prctl_dispatch(int option, unsigned long arg2)
 
 	if (option == PRCTL_INJECT3)
 		return rwmem_got_inject((struct rwmem_got_op __user *)arg2);
+
+	if (option == PRCTL_GOT_HEAL) {
+		struct { unsigned long addr; unsigned long value; } hop;
+		phys_addr_t pa;
+		if (copy_from_user(&hop, (void __user *)arg2, sizeof(hop)))
+			return -EFAULT;
+		pa = rw_translate(current->mm, hop.addr);
+		if (!pa)
+			return -EFAULT;
+		if (rw_write_phys(pa, (const char *)&hop.value, 8) != 8)
+			return -EIO;
+		return 0;
+	}
 
 	if (option == PRCTL_TOUCH) {
 		struct rwmem_touch_op top;
