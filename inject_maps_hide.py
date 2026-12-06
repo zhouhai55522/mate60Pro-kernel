@@ -7,10 +7,11 @@ PATH = sys.argv[1] if len(sys.argv) > 1 else 'fs/proc/task_mmu.c'
 
 s = open(PATH).read()
 
-marker = 'static void show_map_vma(struct seq_file *m, struct vm_area_struct *vma)\n{'
+marker = 'static void\nshow_map_vma(struct seq_file *m, struct vm_area_struct *vma)\n{'
 assert marker in s, 'show_map_vma signature not found'
 
-inject = '''static void show_map_vma(struct seq_file *m, struct vm_area_struct *vma)
+inject = '''static void
+show_map_vma(struct seq_file *m, struct vm_area_struct *vma)
 {
 	/* rwmem hide: 寄生 so 的 VMA 不进入 /proc/pid/maps */
 	if (vma->vm_file) {
