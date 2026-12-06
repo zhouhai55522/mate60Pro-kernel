@@ -1,0 +1,551 @@
+#include "esp.h"
+#include "ui.h"
+#include "globals.h"
+#include "config.h"
+#include "camera.h"
+#include "game.h"
+#include "player.h"
+#include "offsets.h"
+#include "memory.h"
+#include "itemdb.h"
+#include "dfm/dfm_db.h"
+#include "glass_menu.h"
+#include "platform.h"
+
+#include "AndroidImgui.h"
+#include "imgui_internal.h"
+
+#include <android/log.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdarg>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+namespace ESP {
+
+    // 方框 / 射线 / 骨骼的统一线宽。ImGui 的描边按像素算，0.1 基本就是
+    // 亚像素细线，屏幕上看是一条很淡的边。
+    constexpr float kLineWidth = 0.1f;
+
+    std::vector<LootItem> LootItems;
+    uint64_t LootScanTimeMs = 0;
+
+    static Vec3 SelfLocation{};
+
+    static uint64_t NowMs() {
+        using namespace std::chrono;
+        return duration_cast<milliseconds>(
+                   steady_clock::now().time_since_epoch())
+            .count();
+    }
+
+    static Vec3 ReadWorldLocation(Reader *reader, uint64_t actor) {
+        Vec3 location{};
+        if (reader == nullptr || Player::IsValidPointer(actor) == false) {
+            return location;
+        }
+
+        uint64_t root = 0;
+        if (!reader->Read(actor + Offset::RootComponent, root)) return location;
+        if (!Player::IsValidPointer(root)) return location;
+
+        reader->Read(root + Offset::RelativeLocation, location);
+        return location;
+    }
+
+    // 实机校准用: 每 5 秒打一条物资样本。看 logcat 的 DFM_LOOT 行就能确认
+    // Category/Sequence 拼出来的 ID 是否命中内置表 (builtin=1)。
+    static void LogLootSample(const LootItem &item) {
+        static uint64_t lastLogMs = 0;
+        const uint64_t now = NowMs();
+        if (lastLogMs != 0 && now - lastLogMs < 5000) return;
+        lastLogMs = now;
+        __android_log_print(
+            ANDROID_LOG_INFO, "DFM_LOOT",
+            "sample id=%llu category=%u sequence=%u builtin=%d name=%s fname=%s",
+            static_cast<unsigned long long>(item.ItemId), item.Category,
+            item.Sequence, DFM::IsKnownItem(item.ItemId) ? 1 : 0,
+            item.Name.c_str(), item.IdName.c_str());
+    }
+
+    void ScanLoot() {
+        LootItems.clear();
+        LootScanTimeMs = NowMs();
+
+        Config &settings = ConfigManager::Current;
+        if (!settings.Loot) return;
+        if (!Game::IsAttached() || dr == nullptr) return;
+
+        // 自身坐标
+        SelfLocation = Vec3::Zero();
+        if (MySelf != 0) {
+            Player::Entity self;
+            if (Player::ReadEntity(dr, static_cast<uint64_t>(MySelf), self, false)) {
+                SelfLocation = self.WorldLocation;
+            }
+        }
+        if (SelfLocation.IsZero()) SelfLocation = Camera::Current.Location;
+
+        const float range = std::clamp(static_cast<float>(settings.LootRange), 5.0f,
+                                       200.0f);
+        const float rangeSquared =
+            range * range * Offset::MeterToUnit * Offset::MeterToUnit;
+
+        const std::vector<uint64_t> &actors = Game::Actors();
+        const uint64_t selfPawn = static_cast<uint64_t>(MySelf);
+
+        for (uint64_t actor : actors) {
+            if (actor < Offset::MinValidPointer ||
+                actor > Offset::MaxValidPointer) {
+                continue;
+            }
+            if (actor == selfPawn) continue;
+
+            Vec3 world = ReadWorldLocation(dr, actor);
+            if (!world.IsFinite() || world.IsZero()) continue;
+
+            if (Vec3::DistanceSquared(world, SelfLocation) > rangeSquared) continue;
+
+            // PickupItemInfo 合理性
+            int32_t category = 0;
+            int32_t sequence = 0;
+            int32_t count = 0;
+            if (!dr->Read(actor + Offset::Pickup_ItemInfo + Offset::ItemInfo_Category,
+                          category)) {
+                continue;
+            }
+            if (!dr->Read(actor + Offset::Pickup_ItemInfo + Offset::ItemInfo_Sequence,
+                          sequence)) {
+                continue;
+            }
+            if (!dr->Read(actor + Offset::Pickup_ItemInfo + Offset::ItemInfo_Count,
+                          count)) {
+                continue;
+            }
+
+            // Category 是 7 位类别号 (例: 1508005 情报类), Sequence 是 4 位序号。
+            // 旧代码把 Category 上限写成 4096, 绝大多数物资在第一步就被过滤掉,
+            // 表里 1190 条物资名一条也用不上。
+            if (category <= 0 || category > 9999999) continue;
+            if (sequence < 0 || sequence > 99999) continue;
+            if (count <= 0 || count > 99999) continue;
+
+            uint64_t itemId = DFM::MakeItemId(
+                static_cast<uint32_t>(category),
+                static_cast<uint32_t>(sequence));
+            // 兜底: 某些版本把完整 11 位 ID 直接放在 Category 里, Sequence 为 0。
+            if (!DFM::IsKnownItem(itemId)) {
+                const uint64_t direct =
+                    static_cast<uint64_t>(static_cast<uint32_t>(category));
+                if (DFM::IsKnownItem(direct)) itemId = direct;
+            }
+
+            std::string idName;
+            Names::ReadFName(dr, actor + Offset::Pickup_InventoryIdName, idName);
+            if (idName.empty()) {
+                char buffer[48];
+                snprintf(buffer, sizeof(buffer), "%d:%d", category, sequence);
+                idName = buffer;
+            }
+
+            LootItem item;
+            item.Address = actor;
+            item.ItemId = itemId;
+            item.World = world;
+            item.Category = static_cast<uint32_t>(category);
+            item.Sequence = static_cast<uint32_t>(sequence);
+            item.Count = count;
+            item.IdName = idName;
+
+            // 价格仍走 /data/dfm_items.txt: 支持按 FName 或按 11 位数字 ID 配。
+            char idKey[32];
+            snprintf(idKey, sizeof(idKey), "%llu",
+                     static_cast<unsigned long long>(itemId));
+            int price = -1;
+            std::string display;
+            bool priced = ItemDB::PriceOf(idName, price, display);
+            if (!priced) priced = ItemDB::PriceOf(idKey, price, display);
+
+            // 名称优先级: 内置 ID 表 (无需配置) > 自填表 > 原始 FName
+            if (const std::string *tableName = DFM::ItemName(itemId)) {
+                item.Name = *tableName;
+            } else if (priced) {
+                item.Name = display;
+            } else {
+                item.Name = idName;
+            }
+            item.PriceKnown = priced && price >= 0;
+            item.Price = priced ? price : -1;
+
+            if (item.PriceKnown && item.Price < settings.LootMinPrice) continue;
+            if (!item.PriceKnown && settings.LootRequirePrice) continue;
+
+            LogLootSample(item);
+            LootItems.push_back(std::move(item));
+        }
+    }
+
+    bool CalcBox(const Player::Entity &entity, const Vec2 &, Vec2 &min,
+                 Vec2 &max) {
+        const Vec3 &root = entity.WorldLocation;
+
+        float height = entity.CapsuleHalfHeight * 2.0f;
+        if (!std::isfinite(height) || height < 120.0f || height > 240.0f) {
+            height = 180.0f;
+        }
+
+        // WorldLocation 是角色中心(胶囊中心), 框上下各半个身高
+        const float halfHeight = height * 0.5f;
+
+        Vec2 top;
+        Vec2 bottom;
+        if (!Camera::WorldToScreen(
+                Vec3(root.x, root.y, root.z + halfHeight), top)) {
+            return false;
+        }
+        if (!Camera::WorldToScreen(
+                Vec3(root.x, root.y, root.z - halfHeight), bottom)) {
+            return false;
+        }
+
+        const float span = bottom.y - top.y;
+        if (!std::isfinite(span) || span <= 2.0f) return false;
+
+        const float width = span * 0.55f;
+        if (!std::isfinite(width) || width <= 1.0f) return false;
+
+        const float centerX = top.x;
+        const float left = centerX - width * 0.5f;
+        const float right = centerX + width * 0.5f;
+
+        if (width > static_cast<float>(abs_ScreenX) * 2.0f) return false;
+        if (right < 0.0f || left > static_cast<float>(abs_ScreenX)) return false;
+        if (bottom.y < 0.0f || top.y > static_cast<float>(abs_ScreenY)) {
+            return false;
+        }
+
+        min = Vec2(left, top.y);
+        max = Vec2(right, bottom.y);
+        return true;
+    }
+
+    // 队伍 -> 血条颜色, 同一个队伍固定同色
+    static ImU32 TeamBarColor(int32_t teamId) {
+        static const ImU32 palette[] = {
+            IM_COL32(255, 60, 60, 255),    // 红
+            IM_COL32(255, 150, 40, 255),   // 橙
+            IM_COL32(255, 230, 60, 255),   // 黄
+            IM_COL32(80, 255, 90, 255),    // 绿
+            IM_COL32(60, 220, 255, 255),   // 青
+            IM_COL32(80, 140, 255, 255),   // 蓝
+            IM_COL32(190, 100, 255, 255),  // 紫
+            IM_COL32(255, 110, 210, 255),  // 粉
+            IM_COL32(160, 255, 220, 255),  // 薄荷
+            IM_COL32(255, 200, 140, 255),  // 杏
+        };
+        constexpr size_t count = sizeof(palette) / sizeof(palette[0]);
+
+        if (teamId < 0) return IM_COL32(220, 220, 220, 255);
+        return palette[static_cast<uint32_t>(teamId) % count];
+    }
+
+    void DrawBox(ImDrawList *canvas, const Vec2 &min, const Vec2 &max,
+                 ImU32 color, float thickness) {
+        canvas->AddRect(ImVec2(min.x, min.y), ImVec2(max.x, max.y), color,
+                        0.0f, 0, thickness);
+    }
+
+    static void DrawSkeleton(ImDrawList *canvas, const Skeleton::Pose &pose,
+                             ImU32 color, float headRadius) {
+        Vec2 screen[Skeleton::KeyCount];
+        for (int i = 0; i < Skeleton::KeyCount; ++i) {
+            screen[i] = Camera::WorldToScreen(pose.Points[i]);
+        }
+
+        for (int i = 0; i < Skeleton::LinkCount; ++i) {
+            const int a = Skeleton::Links[i][0];
+            const int b = Skeleton::Links[i][1];
+            if (!screen[a].IsFinite() || !screen[b].IsFinite()) continue;
+            canvas->AddLine(ImVec2(screen[a].x, screen[a].y),
+                            ImVec2(screen[b].x, screen[b].y), color, kLineWidth);
+        }
+
+        if (screen[Skeleton::KeyHead].IsFinite()) {
+            canvas->AddCircle(
+                ImVec2(screen[Skeleton::KeyHead].x, screen[Skeleton::KeyHead].y),
+                headRadius, color, 16, kLineWidth);
+        }
+    }
+
+    void DrawPlayers(ImDrawList *canvas) {
+        if (canvas == nullptr || !Game::IsAttached()) return;
+        if (!Camera::IsReady()) return;
+
+        Config &settings = ConfigManager::Current;
+
+        VisiblePlayers = 0;
+        AimedBonePoint = AimedBone{};
+
+        const std::vector<uint64_t> &players = Game::Players();
+
+        if (players.empty()) {
+            if (settings.PlayerCount) {
+                char text[32];
+                snprintf(text, sizeof(text), "%d", VisiblePlayers);
+                canvas->AddText(ImGui::GetFont(), 42.0f,
+                                ImVec2(px - 40.0f, 80.0f),
+                                IM_COL32(255, 255, 255, 220), text);
+            }
+            return;
+        }
+
+        const uint64_t selfPawn = static_cast<uint64_t>(MySelf);
+
+        // 自身队伍
+        int localTeam = -1;
+        if (selfPawn != 0) {
+            uint64_t teamComp = 0;
+            if (dr->Read(selfPawn + Offset::TeamComp, teamComp) &&
+                Player::IsValidPointer(teamComp)) {
+                int32_t team = -1;
+                if (dr->Read(teamComp + Offset::Team_TeamID, team)) {
+                    localTeam = team;
+                }
+            }
+        }
+
+        Vec3 selfLocation = Camera::Current.Location;
+        if (selfPawn != 0) {
+            Player::Entity selfEntity;
+            if (Player::ReadEntity(dr, selfPawn, selfEntity, false)) {
+                selfLocation = selfEntity.WorldLocation;
+            }
+        }
+
+        Player::Entity entity;
+        Skeleton::RawBones bones;
+        Skeleton::Pose pose;
+
+        for (uint64_t pawn : players) {
+            if (pawn == selfPawn) continue;
+
+            // 1) 轻量字段: 坐标 / 胶囊 / 骨骼组件
+            bool haveEntity = Player::ReadEntity(dr, pawn, entity, false);
+
+            float distance = 0.0f;
+            if (haveEntity) {
+                distance = Vec3::Distance(entity.WorldLocation, selfLocation) *
+                           Offset::UnitToMeter;
+            }
+
+            if (!haveEntity || distance > 500.0f) continue;
+
+            Vec2 rootScreen;
+            if (!Camera::WorldToScreen(entity.WorldLocation, rootScreen)) continue;
+
+            Vec2 min;
+            Vec2 max;
+            if (!CalcBox(entity, rootScreen, min, max)) continue;
+
+            // 2) 重字段: 只对屏幕内的玩家读, 省 ioctl
+            Player::ReadDetail(dr, entity);
+
+            // 真人: 有 PlayerState + 名字 + 非人机; 人机/假人只画骨骼
+            const bool isHuman =
+                entity.PlayerState != 0 && !entity.IsAI && entity.HasName;
+
+            if (settings.IgnoreDead && entity.IsDead) continue;
+            // 忽略人机 = 只显示真人 (训练假人没有 AI 标志, 靠真人判定过滤)
+            if (settings.IgnoreAI && !isHuman) continue;
+            if (settings.IgnoreTeam && localTeam >= 0 &&
+                entity.TeamId == localTeam) {
+                continue;
+            }
+
+            // 真人: 有 PlayerState、有名字、不是人机; 训练场假人三条都不满足
+            const ImU32 color = isHuman ? IM_COL32(255, 64, 64, 255)
+                                        : IM_COL32(255, 255, 255, 255);
+
+            if (isHuman) {
+                if (settings.Box) DrawBox(canvas, min, max, color, kLineWidth);
+
+                if (settings.Snapline) {
+                    canvas->AddLine(ImVec2(px, 120.0f),
+                                    ImVec2(rootScreen.x, min.y), color, kLineWidth);
+                }
+
+                float ratio = 0.0f;
+                if (entity.MaxHealth > 1.0f && entity.Health > 0.0f) {
+                    ratio = std::clamp(entity.Health / entity.MaxHealth, 0.0f, 1.0f);
+                }
+
+                const bool showBar = settings.HealthBar && entity.MaxHealth > 1.0f;
+                const float barHeight =
+                    std::clamp((max.y - min.y) * 0.035f, 4.0f, 10.0f);
+                const float barY = min.y - barHeight - 3.0f;
+
+                if (showBar) {
+                    canvas->AddRectFilled(ImVec2(min.x, barY),
+                                          ImVec2(max.x, barY + barHeight),
+                                          IM_COL32(0, 0, 0, 170));
+                    canvas->AddRectFilled(
+                        ImVec2(min.x, barY),
+                        ImVec2(min.x + (max.x - min.x) * ratio, barY + barHeight),
+                        TeamBarColor(entity.TeamId));
+                }
+
+                float textY = showBar ? barY - 20.0f : min.y - 20.0f;
+
+                if (settings.Name && !entity.Name.empty()) {
+                    canvas->AddText(ImVec2(min.x, textY), color,
+                                    entity.Name.c_str());
+                    textY -= 18.0f;
+                }
+
+                if (settings.Operator && !entity.HeroName.empty()) {
+                    canvas->AddText(ImVec2(min.x, textY),
+                                    IM_COL32(190, 150, 255, 255),
+                                    entity.HeroName.c_str());
+                    textY -= 18.0f;
+                }
+
+                if (settings.Weapon && !entity.WeaponName.empty()) {
+                    canvas->AddText(ImVec2(min.x, textY),
+                                    IM_COL32(255, 200, 120, 255),
+                                    entity.WeaponName.c_str());
+                    textY -= 18.0f;
+                }
+
+                if (settings.Armor &&
+                    (entity.HeadLevel > 0 || entity.BodyLevel > 0)) {
+                    char buffer[64];
+                    snprintf(buffer, sizeof(buffer), "头%d 甲%d",
+                             entity.HeadLevel, entity.BodyLevel);
+                    canvas->AddText(ImVec2(min.x, textY),
+                                    IM_COL32(130, 200, 255, 255), buffer);
+                }
+
+                if (settings.Distance) {
+                    char buffer[48];
+                    snprintf(buffer, sizeof(buffer), "%.0f m", distance);
+                    canvas->AddText(ImVec2(min.x, max.y + 4.0f),
+                                    IM_COL32(220, 220, 220, 255), buffer);
+                }
+
+                if (entity.KnockedDown) {
+                    canvas->AddText(ImVec2(min.x, max.y + 20.0f),
+                                    IM_COL32(255, 120, 0, 255), "倒地");
+                }
+
+                if (entity.IsFiring && settings.ShowFiring) {
+                    canvas->AddText(ImVec2(max.x + 4.0f, min.y + 16.0f),
+                                    IM_COL32(255, 60, 60, 255), "开火");
+                }
+            } else if (settings.BotBox) {
+                // 人机盒子：白色，和真人同一个线宽
+                DrawBox(canvas, min, max, color, kLineWidth);
+            }
+
+            // 骨骼: 真人红色, 人机白色
+            if ((settings.Skeleton || settings.BoneIndexes) && entity.HasMesh()) {
+                if (Skeleton::ReadRawBones(dr, entity.Mesh, entity.WorldLocation,
+                                          bones)) {
+                    Skeleton::AlignToCenter(bones, entity.WorldLocation,
+                                            entity.CapsuleHalfHeight);
+
+                    if (settings.BoneIndexes) {
+                        for (size_t b = 0; b < bones.World.size(); ++b) {
+                            const Vec2 point = Camera::WorldToScreen(bones.World[b]);
+                            if (!point.IsFinite()) continue;
+                            if (point.x < 0.0f || point.y < 0.0f) continue;
+
+                            canvas->AddCircleFilled(ImVec2(point.x, point.y), 2.5f,
+                                                    IM_COL32(0, 255, 255, 180), 6);
+                        }
+                    }
+
+                    if (settings.Skeleton) {
+                        for (int k = 0; k < Skeleton::KeyCount; ++k) {
+                            Skeleton::ManualBones[k] =
+                                settings.BoneSource == 1 ? settings.ManualBones[k]
+                                                         : -1;
+                        }
+                        Skeleton::BuildPose(bones, entity.WorldLocation,
+                                            entity.CapsuleHalfHeight,
+                                            entity.Facing.Yaw, pose);
+                        const float headRadius = std::clamp(
+                            (max.x - min.x) * 0.11f, 8.0f, 42.0f);
+                        if (pose.Valid) {
+                            DrawSkeleton(canvas, pose, color, headRadius);
+                        }
+                    }
+                }
+            }
+
+            ++VisiblePlayers;
+        }
+
+        if (settings.PlayerCount) {
+            char text[32];
+            snprintf(text, sizeof(text), "%d", VisiblePlayers);
+            canvas->AddText(ImGui::GetFont(), 42.0f, ImVec2(px - 40.0f, 80.0f),
+                            IM_COL32(255, 255, 255, 220), text);
+        }
+    }
+
+    void DrawLoot(ImDrawList *canvas) {
+        if (canvas == nullptr || !Camera::IsReady()) return;
+        if (!ConfigManager::Current.Loot) return;
+
+        VisibleLoots = 0;
+
+        for (const LootItem &item : LootItems) {
+            Vec2 screen;
+            if (!Camera::WorldToScreen(item.World, screen)) continue;
+            if (screen.x < 0.0f || screen.y < 0.0f) continue;
+            if (screen.x > static_cast<float>(abs_ScreenX) ||
+                screen.y > static_cast<float>(abs_ScreenY)) {
+                continue;
+            }
+
+            const Vec3 origin =
+                SelfLocation.IsZero() ? Camera::Current.Location : SelfLocation;
+            const float distance =
+                Vec3::Distance(item.World, origin) * Offset::UnitToMeter;
+
+            std::string line;
+            if (ConfigManager::Current.LootShowName) line = item.Name;
+
+            if (ConfigManager::Current.LootShowPrice && item.PriceKnown) {
+                char buffer[64];
+                snprintf(buffer, sizeof(buffer), "%s%d",
+                         line.empty() ? "" : "  ", item.Price);
+                line += buffer;
+            }
+            if (ConfigManager::Current.LootShowDistance) {
+                char buffer[48];
+                snprintf(buffer, sizeof(buffer), "%s%.0fm",
+                         line.empty() ? "" : "  ", distance);
+                line += buffer;
+            }
+            if (line.empty()) line = item.IdName;
+
+            canvas->AddCircleFilled(ImVec2(screen.x, screen.y), 4.0f,
+                                    LootColor, 8);
+            canvas->AddText(ImVec2(screen.x + 8.0f, screen.y - 8.0f), LootColor,
+                            line.c_str());
+
+            ++VisibleLoots;
+        }
+    }
+}
+
+namespace UI {
+
+    void Layout_tick_UI(bool *main_thread_flag) {
+        GlassMenu::Draw(main_thread_flag);
+    }
+}

@@ -1,0 +1,1237 @@
+/*
+ * 黑色透明 UI —— 移植自《黑色透明UI10》的 QianyuMenu 界面风格。
+ *
+ * 结构照搬源工程：
+ *   左侧竖排导航（分组标题 + 条目） / 顶栏（标题 + 工具按钮） / 右侧内容流
+ *   面板是半透明黑色圆角块，配细边框、内高光、行卡片。
+ *   三套色板：深色（默认，黑色透明）/ 黑金 / 浅色，顶栏一键循环。
+ *
+ * 控件全部用 ImDrawList 自绘 + 光标行布局 + IsMouseHoveringRect 命中，
+ * 不建 ImGui 控件，也不依赖 ImGui 的样式系统。
+ *
+ * 与源工程的差异：
+ *   - 源工程的玻璃面板走 ytbl（OpenGL ES3 抓帧折射），本工程是 Vulkan
+ *     独立 overlay 窗口，抓不到下层画面，所以玻璃改成半透明纯色 + 描边 + 内高光。
+ *   - 页面按本工程功能重排：主页 / 绘制 / 物资 / 设置。
+ */
+#include "glass_menu.h"
+
+#include "chibi_avatar.h"
+
+#include "camera.h"
+#include "config.h"
+#include "esp.h"
+#include "game.h"
+#include "globals.h"
+#include "imgui.h"
+#include "itemdb.h"
+#include "memory.h"
+#include "offsets.h"
+#include "platform.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+namespace {
+
+// ---------------- 色板 ----------------
+struct Theme {
+    ImU32 winBg;
+    ImU32 winBorder;
+    ImU32 innerEdge;
+    ImU32 line;
+    ImU32 ink;
+    ImU32 ink2;
+    ImU32 acc;
+    ImU32 card;
+    ImU32 field;
+    ImU32 track;
+    ImU32 sideSel;
+    ImU32 toggleOff;
+    ImU32 ok;
+    ImU32 warn;
+    ImU32 err;
+};
+
+Theme T;
+
+// 白色液态玻璃：唯一主题。参数对齐 ytbl 的白色玻璃（白 38%~55% 高光、
+// 10% 柔和阴影、1.5px 白描边），不再提供切换。
+void ApplyTheme(int) {
+    T.winBg = IM_COL32(255, 255, 255, 208);
+    T.winBorder = IM_COL32(255, 255, 255, 220);
+    T.innerEdge = IM_COL32(255, 255, 255, 240);
+    T.line = IM_COL32(196, 202, 214, 150);
+    T.ink = IM_COL32(24, 26, 32, 255);
+    T.ink2 = IM_COL32(104, 112, 126, 255);
+    T.acc = IM_COL32(255, 255, 255, 255);   // 填充用的「更白」
+    T.card = IM_COL32(255, 255, 255, 168);
+    T.field = IM_COL32(255, 255, 255, 190);
+    T.track = IM_COL32(228, 232, 240, 255);
+    T.sideSel = IM_COL32(255, 255, 255, 200);
+    T.toggleOff = IM_COL32(220, 224, 232, 255);
+    T.ok = IM_COL32(24, 26, 32, 255);
+    T.warn = IM_COL32(104, 112, 126, 255);
+    T.err = IM_COL32(24, 26, 32, 255);
+}
+
+// ---------------- 状态 ----------------
+enum Page { kHome = 0, kDraw = 1, kLoot = 2, kSet = 3 };
+
+// 开关 / 切页统一定义成「缓动 + 速度」两条轨道：
+// 缓动决定曲线形状（开合有回弹、切页纯顺滑），速度决定跟手程度。
+// 两条轨道都在 Draw 里用同一套半隐式积分推进，帧率波动时轨迹不变。
+// 开与关共用一条曲线、一个时长：关闭就是开启的时间反演，形状逐帧镜像。
+constexpr float kToggleDuration = 0.38f;
+constexpr float kPageDuration = 0.26f;  // 切页过渡时长
+constexpr float kLiftDuration = 0.26f;  // 导航高亮块滑动时长
+
+struct MenuState {
+    Page page = kHome;
+    Page prevPage = kHome;
+    int style = 0;
+    bool visible = true;
+    float x = 0.0f;
+    float y = 0.0f;
+    bool placed = false;
+    bool dragging = false;
+    // 切页：p 是目标值（0 刚切 / 1 就位），v 是跟手速度；0->1 是旧页退场，
+    // 1->0 是回弹到一半又切回去。slide 供旧实现/测试读取。
+    float slide = 1.0f;
+    float pageP = 1.0f;
+    // 开合：appear 是经过缓动的视觉进度，linear 是线性时间轴（驱动曲线）。
+    float appear = 0.0f;
+    float appearLinear = 0.0f;
+    float openDur = kToggleDuration;  // 从半截接回来时按剩余进度缩短
+    float liftP = 0.0f;   // 导航高亮块当前落点（0..3，可为小数表示正在滑动）
+    float liftFrom = 0.0f;  // 本次滑动的起点
+    float liftT = 1.0f;     // 本次滑动的时间进度 0..1
+    float pageT = 1.0f;     // 切页时间进度 0..1
+    bool closing = false; // 关闭动画进行中
+};
+
+MenuState g_menu;
+bool g_ready = false;
+float g_scale = 1.0f;  // 设备密度
+
+inline float S(float value) { return value * g_scale; }
+
+float TextW(const char* text, float size) {
+    if (text == nullptr || text[0] == '\0') return 0.0f;
+    return ImGui::GetFont()->CalcTextSizeA(size, FLT_MAX, 0.0f, text).x;
+}
+
+void Text(ImDrawList* dl, float x, float y, float size, ImU32 color, const char* text) {
+    if (text == nullptr || text[0] == '\0') return;
+    dl->AddText(ImGui::GetFont(), size, ImVec2(x, y), color, text);
+}
+
+// 行动画：0/1 之间平滑过渡。
+float Anim(ImGuiID id, bool on, float speed = 14.0f) {
+    ImGuiStorage* storage = ImGui::GetStateStorage();
+    float value = storage->GetFloat(id, on ? 1.0f : 0.0f);
+    const float target = on ? 1.0f : 0.0f;
+    const float dt = std::min(ImGui::GetIO().DeltaTime, 0.05f);
+    value += (target - value) * std::min(1.0f, speed * dt);
+    storage->SetFloat(id, value);
+    return value;
+}
+
+ImU32 Lerp(ImU32 from, ImU32 to, float t) {
+    t = std::clamp(t, 0.0f, 1.0f);
+    const int ar = (from >> IM_COL32_R_SHIFT) & 0xFF, ag = (from >> IM_COL32_G_SHIFT) & 0xFF,
+              ab = (from >> IM_COL32_B_SHIFT) & 0xFF, aa = (from >> IM_COL32_A_SHIFT) & 0xFF;
+    const int br = (to >> IM_COL32_R_SHIFT) & 0xFF, bg = (to >> IM_COL32_G_SHIFT) & 0xFF,
+              bb = (to >> IM_COL32_B_SHIFT) & 0xFF, ba = (to >> IM_COL32_A_SHIFT) & 0xFF;
+    const int r = (int)(ar + (br - ar) * t + 0.5f);
+    const int g = (int)(ag + (bg - ag) * t + 0.5f);
+    const int b = (int)(ab + (bb - ab) * t + 0.5f);
+    const int a = (int)(aa + (ba - aa) * t + 0.5f);
+    return IM_COL32(r, g, b, a);
+}
+
+ImU32 Alpha(ImU32 color, float alpha) {
+    const int a = (int)(((color >> IM_COL32_A_SHIFT) & 0xFF) * std::clamp(alpha, 0.0f, 1.0f));
+    return (color & 0x00FFFFFFu) | ((ImU32)a << IM_COL32_A_SHIFT);
+}
+
+inline bool HitClick(const ImVec2& a, const ImVec2& b) {
+    const ImVec2 mouse = ImGui::GetIO().MousePos;
+    return ImGui::IsMouseClicked(ImGuiMouseButton_Left) && mouse.x >= a.x && mouse.x <= b.x
+        && mouse.y >= a.y && mouse.y <= b.y;
+}
+
+// ---------------- 缓动与装饰 ----------------
+// 开合曲线：温和版 easeOutBack。
+// 起步利落但不瞬跳，中段匀速推进，末段越过 1 一次再回来——峰值过冲 5.7%，
+// 就是那一下「弹」的手感。首帧斜率约 4.2（不是无穷），60fps 采样不会失真。
+float EaseOpen(float t) {
+    t = std::clamp(t, 0.0f, 1.0f);
+    constexpr float c1 = 1.25f;
+    constexpr float c3 = c1 + 1.0f;
+    const float u = t - 1.0f;
+    return 1.0f + c3 * u * u * u + c1 * u * u;
+}
+
+// 切页缓动：起步快、收尾慢，位移小但能看清是一段运动。
+float EaseSlide(float t) {
+    t = std::clamp(t, 0.0f, 1.0f);
+    const float inv = 1.0f - t;
+    return 1.0f - inv * inv * inv;
+}
+
+// 导航高亮滑动缓动：两头缓、中间快。
+// 这是「移动到某个位置」而不是「弹出来」，起手先慢半拍再加速，
+// 收尾又稳稳落位，眼睛跟得住；单帧最大位移比纯 easeOut 低一半。
+float EaseLift(float t) {
+    t = std::clamp(t, 0.0f, 1.0f);
+    if (t < 0.5f) return 4.0f * t * t * t;
+    const float u = -2.0f * t + 2.0f;
+    return 1.0f - u * u * u * 0.5f;
+}
+
+float RandRange(float lo, float hi) {
+    return lo + (hi - lo) * ((float)(rand() % 1000) / 999.0f);
+}
+
+// 樱花花瓣
+struct Petal {
+    float x;
+    float y;
+    float vx;
+    float vy;
+    float rot;
+    float spin;
+    float size;
+    float sway;
+};
+
+constexpr int kPetalCount = 34;
+Petal g_petals[kPetalCount];
+bool g_petalsReady = false;
+float g_animTime = 0.0f;
+
+void ResetPetal(Petal& petal, float w, float h, bool spread) {
+    petal.x = RandRange(-12.0f, w + 12.0f);
+    petal.y = spread ? RandRange(-h, h) : RandRange(-50.0f, -8.0f);
+    petal.vx = RandRange(-16.0f, 8.0f);
+    petal.vy = RandRange(24.0f, 58.0f);
+    petal.rot = RandRange(0.0f, 6.283f);
+    petal.spin = RandRange(-1.5f, 1.5f);
+    petal.size = RandRange(3.0f, 6.5f);
+    petal.sway = RandRange(0.0f, 6.283f);
+}
+
+void UpdatePetals(float dt, float w, float h) {
+    if (!g_petalsReady) {
+        srand(20261113);
+        for (Petal& petal : g_petals) ResetPetal(petal, w, h, true);
+        g_petalsReady = true;
+    }
+    for (Petal& petal : g_petals) {
+        petal.y += petal.vy * dt;
+        petal.x += petal.vx * dt + sinf(g_animTime * 1.6f + petal.sway) * 0.55f;
+        petal.rot += petal.spin * dt;
+        if (petal.y > h + 26.0f || petal.x < -26.0f || petal.x > w + 26.0f) {
+            ResetPetal(petal, w, h, false);
+        }
+    }
+}
+
+void DrawPetals(ImDrawList* dl, const ImVec2& pos, const ImVec2& size) {
+    dl->PushClipRect(pos, ImVec2(pos.x + size.x, pos.y + size.y), true);
+    for (const Petal& petal : g_petals) {
+        const ImVec2 center(pos.x + petal.x, pos.y + petal.y);
+        dl->AddEllipseFilled(center, ImVec2(petal.size, petal.size * 0.6f),
+                             IM_COL32(255, 255, 255, 170), petal.rot, 10);
+        dl->AddEllipseFilled(ImVec2(center.x - petal.size * 0.2f, center.y - petal.size * 0.2f),
+                             ImVec2(petal.size * 0.45f, petal.size * 0.28f),
+                             IM_COL32(255, 224, 236, 170), petal.rot, 8);
+    }
+    dl->PopClipRect();
+}
+
+// 看板娘纹理：运行时从内嵌 PNG 解码。窗口重建（如切换过录制）后
+// ImGui 上下文变化，需要重新上传一次。
+void* g_chibiTex = nullptr;
+ImGuiContext* g_chibiCtx = nullptr;
+
+void EnsureChibiTexture() {
+    ImGuiContext* ctx = ImGui::GetCurrentContext();
+    if (ctx == g_chibiCtx && g_chibiTex != nullptr) return;
+    g_chibiCtx = ctx;
+    g_chibiTex = nullptr;
+#ifdef DFM_TEST_FAKE_TEXTURE
+    // 离线渲染测试没有 Vulkan 后端，用一个假 ID 让 CPU 光栅化器识别。
+    g_chibiTex = (void*)(intptr_t)1;
+    return;
+#else
+    if (!graphics) return;
+    TextureInfo info = graphics->LoadTextureFromMemory(
+        const_cast<unsigned char*>(kChibiAvatarPng), (int)kChibiAvatarPngSize);
+    if (info.DS != 0) g_chibiTex = (void*)(intptr_t)info.DS;
+#endif
+}
+
+// 看板娘：squash 是受击/落地的竖向压缩量（1 = 不压缩）。
+// 优先画纹理，纹理不可用时回退到程序化 Q 版。
+void DrawChibi(ImDrawList* dl, float cx, float cy, float scale, float squash = 1.0f) {
+    EnsureChibiTexture();
+    if (g_chibiTex != nullptr) {
+        const float t = g_animTime;
+        const float breathe = sinf(t * 1.6f) * 2.0f * scale;
+        const float sway = sinf(t * 0.9f) * 0.035f;
+        const float half = 70.0f * scale * squash;
+        const float y = cy + breathe;
+        // 地面阴影
+        dl->AddEllipseFilled(ImVec2(cx, y + half * 0.94f), ImVec2(half * 0.55f, half * 0.12f),
+                             IM_COL32(236, 120, 160, 55), 0.0f, 24);
+        const float c = cosf(sway), s = sinf(sway);
+        auto rotate = [&](float dx, float dy) {
+            return ImVec2(cx + dx * c - dy * s, y + dx * s + dy * c);
+        };
+        dl->AddImageQuad(ImTextureRef((ImTextureID)(intptr_t)g_chibiTex), rotate(-half, -half),
+                         rotate(half, -half), rotate(half, half), rotate(-half, half),
+                         ImVec2(0.0f, 0.0f), ImVec2(1.0f, 0.0f), ImVec2(1.0f, 1.0f),
+                         ImVec2(0.0f, 1.0f), IM_COL32(255, 255, 255, 255));
+        return;
+    }
+    // ---- 回退：程序化 Q 版 ----
+
+    const float t = g_animTime;
+    const float S = scale * squash;
+    const float blinkPhase = fmodf(t, 3.4f);
+    const bool blink = blinkPhase > 3.26f;
+    const float breathe = sinf(t * 1.6f) * 1.5f * S;
+
+    const ImU32 hairDark = IM_COL32(255, 146, 182, 255);
+    const ImU32 hairLight = IM_COL32(255, 178, 206, 255);
+    const ImU32 skin = IM_COL32(255, 235, 241, 255);
+    const ImU32 eye = IM_COL32(110, 56, 86, 255);
+    const ImU32 blush = IM_COL32(255, 150, 178, 140);
+    const float baseY = cy + breathe;
+
+    // 后发 + 双马尾
+    dl->AddCircleFilled(ImVec2(cx, baseY + 8.0f * S), 52.0f * S, hairDark, 48);
+    dl->AddCircleFilled(ImVec2(cx - 52.0f * S, baseY + 30.0f * S), 19.0f * S, hairDark, 30);
+    dl->AddCircleFilled(ImVec2(cx + 52.0f * S, baseY + 30.0f * S), 19.0f * S, hairDark, 30);
+    dl->AddCircleFilled(ImVec2(cx - 54.0f * S, baseY + 46.0f * S), 12.0f * S, hairDark, 24);
+    dl->AddCircleFilled(ImVec2(cx + 54.0f * S, baseY + 46.0f * S), 12.0f * S, hairDark, 24);
+    // 脸
+    dl->AddCircleFilled(ImVec2(cx, baseY + 4.0f * S), 40.0f * S, skin, 48);
+    // 刘海
+    dl->AddCircleFilled(ImVec2(cx - 23.0f * S, baseY - 16.0f * S), 23.0f * S, hairLight, 32);
+    dl->AddCircleFilled(ImVec2(cx + 23.0f * S, baseY - 16.0f * S), 23.0f * S, hairLight, 32);
+    dl->AddCircleFilled(ImVec2(cx, baseY - 27.0f * S), 27.0f * S, hairLight, 32);
+    // 呆毛
+    dl->AddBezierCubic(ImVec2(cx + 4.0f * S, baseY - 50.0f * S),
+                       ImVec2(cx + 6.0f * S, baseY - 72.0f * S),
+                       ImVec2(cx + 30.0f * S, baseY - 66.0f * S),
+                       ImVec2(cx + 24.0f * S, baseY - 46.0f * S), hairDark, 3.0f * S, 16);
+    // 眼睛
+    const float eyeRy = blink ? 1.4f * S : 11.0f * S;
+    dl->AddEllipseFilled(ImVec2(cx - 15.0f * S, baseY + 3.0f * S), ImVec2(8.5f * S, eyeRy),
+                         eye, 0.0f, 20);
+    dl->AddEllipseFilled(ImVec2(cx + 15.0f * S, baseY + 3.0f * S), ImVec2(8.5f * S, eyeRy),
+                         eye, 0.0f, 20);
+    if (!blink) {
+        dl->AddCircleFilled(ImVec2(cx - 17.5f * S, baseY - 1.0f * S), 3.0f * S,
+                            IM_COL32(255, 255, 255, 255), 12);
+        dl->AddCircleFilled(ImVec2(cx + 12.5f * S, baseY - 1.0f * S), 3.0f * S,
+                            IM_COL32(255, 255, 255, 255), 12);
+        dl->AddCircleFilled(ImVec2(cx + 17.0f * S, baseY + 6.0f * S), 1.6f * S,
+                            IM_COL32(255, 255, 255, 150), 8);
+    }
+    // 腮红
+    dl->AddEllipseFilled(ImVec2(cx - 24.0f * S, baseY + 17.0f * S), ImVec2(7.0f * S, 4.0f * S),
+                         blush, 0.0f, 14);
+    dl->AddEllipseFilled(ImVec2(cx + 24.0f * S, baseY + 17.0f * S), ImVec2(7.0f * S, 4.0f * S),
+                         blush, 0.0f, 14);
+    // 嘴
+    dl->AddBezierCubic(ImVec2(cx - 5.0f * S, baseY + 21.0f * S),
+                       ImVec2(cx - 2.0f * S, baseY + 26.0f * S),
+                       ImVec2(cx + 2.0f * S, baseY + 26.0f * S),
+                       ImVec2(cx + 5.0f * S, baseY + 21.0f * S),
+                       IM_COL32(214, 110, 140, 255), 2.0f * S, 12);
+}
+
+void PageHome(ImDrawList* dl, float w);
+void PageDraw(ImDrawList* dl, float w);
+void PageLoot(ImDrawList* dl, float w);
+void PageSettings(ImDrawList* dl, float w, bool* running);
+
+// 页面内容分发。
+void DrawPageContent(Page page, float width, bool* running) {
+    switch (page) {
+        case kHome: PageHome(ImGui::GetWindowDrawList(), width); break;
+        case kDraw: PageDraw(ImGui::GetWindowDrawList(), width); break;
+        case kLoot: PageLoot(ImGui::GetWindowDrawList(), width); break;
+        case kSet: PageSettings(ImGui::GetWindowDrawList(), width, running); break;
+        default: break;
+    }
+}
+
+// ---------------- 行基元 ----------------
+void RowBg(ImDrawList* dl, const ImVec2& p, float w, float h, float alpha = 1.0f) {
+    const ImVec2 q(p.x + w, p.y + h);
+    dl->AddRectFilled(p, q, Alpha(T.card, alpha), S(12.0f));
+    // 顶部高光条
+    dl->PushClipRect(p, ImVec2(q.x, p.y + h * 0.5f), true);
+    dl->AddRectFilled(p, q, IM_COL32(255, 255, 255, (int)(46 * alpha)), S(12.0f));
+    dl->PopClipRect();
+    // 底部淡阴影
+    dl->PushClipRect(ImVec2(p.x, q.y - h * 0.28f), q, true);
+    dl->AddRectFilled(p, q, IM_COL32(160, 170, 190, (int)(16 * alpha)), S(12.0f));
+    dl->PopClipRect();
+    dl->AddRect(p, q, Alpha(T.line, 0.45f * alpha), S(12.0f), 0, S(1.0f));
+    dl->AddRect(ImVec2(p.x + 1.0f, p.y + 1.0f), ImVec2(q.x - 1.0f, q.y - 1.0f),
+                IM_COL32(255, 255, 255, (int)(90 * alpha)), S(11.0f), 0, S(1.0f));
+}
+
+void SectionLabel(ImDrawList* dl, const char* title, const char* right = nullptr) {
+    const ImVec2 avail = ImGui::GetContentRegionAvail();
+    ImGui::Dummy(ImVec2(avail.x, S(10.0f)));
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    dl->AddCircleFilled(ImVec2(p.x + S(5.0f), p.y + S(9.0f)), S(3.5f), T.ink2, 12);
+    Text(dl, p.x + S(16.0f), p.y, S(15.0f), T.ink2, title);
+    if (right != nullptr && right[0] != '\0') {
+        const float rw = TextW(right, S(13.0f));
+        Text(dl, p.x + avail.x - rw, p.y + S(2.0f), S(13.0f), T.ink2, right);
+    }
+    ImGui::Dummy(ImVec2(avail.x, S(26.0f)));
+}
+
+bool ToggleRow(ImDrawList* dl, const char* label, bool& value, float h) {
+    const ImVec2 avail = ImGui::GetContentRegionAvail();
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const float w = avail.x;
+    ImGui::Dummy(ImVec2(w, h + S(2.0f)));
+
+    const ImGuiID id = ImGui::GetID(label);
+    RowBg(dl, p, w, h);
+
+    const float labelSize = S(18.0f);
+    Text(dl, p.x + S(16.0f), p.y + (h - labelSize) * 0.5f, labelSize, T.ink, label);
+
+    const float trackW = S(48.0f);
+    const float trackH = S(26.0f);
+    const float tx = p.x + w - trackW - S(16.0f);
+    const float ty = p.y + (h - trackH) * 0.5f;
+    const float on = Anim(id, value, 16.0f);
+    dl->AddRectFilled(ImVec2(tx, ty), ImVec2(tx + trackW, ty + trackH),
+                      Lerp(IM_COL32(232, 234, 240, 255), IM_COL32(255, 255, 255, 255), on),
+                      trackH * 0.5f);
+    dl->AddRect(ImVec2(tx, ty), ImVec2(tx + trackW, ty + trackH),
+                IM_COL32(255, 255, 255, 230), trackH * 0.5f, 0, S(1.0f));
+    const float knob = trackH - S(4.0f);
+    const float kx = tx + S(2.0f) + (trackW - knob - S(4.0f)) * on;
+    dl->AddCircleFilled(ImVec2(kx + knob * 0.5f, ty + trackH * 0.5f), knob * 0.5f,
+                        Lerp(IM_COL32(255, 255, 255, 255), T.ink, on), 20);
+
+    if (HitClick(p, ImVec2(p.x + w, p.y + h))) {
+        value = !value;
+        return true;
+    }
+    return false;
+}
+
+bool SliderRow(ImDrawList* dl, const char* label, int& value, int lo, int hi,
+               const char* suffix, float h) {
+    const ImVec2 avail = ImGui::GetContentRegionAvail();
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const float w = avail.x;
+    ImGui::Dummy(ImVec2(w, h + S(2.0f)));
+    RowBg(dl, p, w, h);
+
+    const float labelSize = S(18.0f);
+    Text(dl, p.x + S(16.0f), p.y + S(10.0f), labelSize, T.ink, label);
+
+    char buffer[64];
+    std::snprintf(buffer, sizeof(buffer), "%d%s", value, suffix != nullptr ? suffix : "");
+    const float valueW = TextW(buffer, labelSize);
+    Text(dl, p.x + w - valueW - S(16.0f), p.y + S(10.0f), labelSize, T.ink2, buffer);
+
+    const float railL = p.x + S(16.0f);
+    const float railR = p.x + w - S(16.0f);
+    const float railY = p.y + h - S(24.0f);
+    const float railH = S(6.0f);
+
+    ImGui::SetCursorScreenPos(ImVec2(p.x, p.y));
+    ImGui::InvisibleButton(label, ImVec2(w, h));
+    const bool active = ImGui::IsItemActive();
+    bool changed = false;
+    if (active) {
+        const float t = std::clamp((ImGui::GetMousePos().x - railL) / (railR - railL), 0.0f,
+                                   1.0f);
+        const int next = lo + (int)lroundf(t * (float)(hi - lo));
+        if (next != value) {
+            value = next;
+            changed = true;
+        }
+    }
+
+    const float t = std::clamp((float)(value - lo) / (float)(hi - lo), 0.0f, 1.0f);
+    const float fx = railL + t * (railR - railL);
+    dl->AddRectFilled(ImVec2(railL, railY), ImVec2(railR, railY + railH),
+                      IM_COL32(210, 214, 224, 255), railH * 0.5f);
+    if (fx > railL + 1.0f) {
+        dl->AddRectFilled(ImVec2(railL, railY), ImVec2(fx, railY + railH),
+                          IM_COL32(255, 255, 255, 245), railH * 0.5f);
+    }
+    const float thumbR = active ? S(11.0f) : S(9.0f);
+    dl->AddCircleFilled(ImVec2(fx, railY + railH * 0.5f), thumbR + S(1.0f),
+                        IM_COL32(0, 0, 0, 40), 24);
+    dl->AddCircleFilled(ImVec2(fx, railY + railH * 0.5f), thumbR,
+                        IM_COL32(255, 255, 255, 255), 24);
+    return changed;
+}
+
+bool ButtonRow(ImDrawList* dl, const char* id, const char* label, ImU32 accent, float h) {
+    const ImVec2 avail = ImGui::GetContentRegionAvail();
+    const ImVec2 p0 = ImGui::GetCursorScreenPos();
+    const float w = avail.x;
+    ImGui::SetCursorScreenPos(p0);
+    ImGui::InvisibleButton(id, ImVec2(w, h));
+    const bool hovered = ImGui::IsItemHovered();
+    const bool held = ImGui::IsItemActive();
+    const bool clicked = ImGui::IsItemDeactivated() && ImGui::IsItemHovered();
+    ImGui::Dummy(ImVec2(w, S(12.0f)));
+
+    // 浮起层次：悬停上浮、按下下沉
+    const float lift = held ? S(1.5f) : (hovered ? -S(1.5f) : 0.0f);
+    const ImVec2 p(p0.x, p0.y + lift);
+    const ImVec2 q(p.x + w, p.y + h);
+    const float radius = h * 0.5f;
+
+    // 1) 投影：按钮要比面板/行卡片明显浮一层
+    const float shadowGain = hovered ? 1.6f : 1.0f;
+    for (int i = 5; i >= 1; --i) {
+        const float spread = (float)i * S(2.4f) * shadowGain;
+        dl->AddRect(ImVec2(p.x - spread, p.y - spread + S(3.0f)),
+                    ImVec2(q.x + spread, q.y + spread + S(3.0f)),
+                    IM_COL32(52, 62, 86, (int)(15 * shadowGain)), radius + spread, 0,
+                    S(2.6f));
+    }
+
+    // 2) 玻璃底
+    const int baseAlpha = held ? 150 : (hovered ? 210 : 180);
+    dl->AddRectFilled(p, q, IM_COL32(255, 255, 255, baseAlpha), radius);
+
+    // 3) 顶部高光
+    dl->PushClipRect(p, ImVec2(q.x, p.y + h * 0.55f), true);
+    dl->AddRectFilled(p, q, IM_COL32(255, 255, 255, 66), radius);
+    dl->PopClipRect();
+
+    // 4) 底部厚度
+    dl->PushClipRect(ImVec2(p.x, q.y - h * 0.32f), q, true);
+    dl->AddRectFilled(p, q, IM_COL32(148, 158, 180, 16), radius);
+    dl->PopClipRect();
+
+    // 5) 描边 + 内高光
+    dl->AddRect(p, q, IM_COL32(255, 255, 255, 235), radius, 0, S(1.6f));
+    dl->AddRect(ImVec2(p.x + 1.2f, p.y + 1.2f), ImVec2(q.x - 1.2f, q.y - 1.2f),
+                IM_COL32(255, 255, 255, 130), radius - 1.2f, 0, S(1.0f));
+
+    // 6) 主按钮/危险按钮只染字和一圈极淡的内光
+    const ImU32 textColor = T.ink;
+    if (accent != 0) {
+        // 主按钮 / 危险按钮：内圈一道更深的玻璃边，靠光影区分而不是颜色
+        dl->AddRect(ImVec2(p.x + 1.4f, p.y + 1.4f), ImVec2(q.x - 1.4f, q.y - 1.4f),
+                    Alpha(T.ink2, 0.55f), radius - 1.4f, 0, S(1.4f));
+    }
+
+    const float size = S(19.0f);
+    const float textW = TextW(label, size);
+    Text(dl, p.x + (w - textW) * 0.5f, p.y + (h - size) * 0.5f, size, textColor, label);
+    return clicked;
+}
+
+
+void InfoRow(ImDrawList* dl, const char* label, const char* value, ImU32 valueColor,
+             float h) {
+    const ImVec2 avail = ImGui::GetContentRegionAvail();
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    ImGui::Dummy(ImVec2(avail.x, h + S(2.0f)));
+    RowBg(dl, p, avail.x, h);
+    const float size = S(18.0f);
+    Text(dl, p.x + S(16.0f), p.y + (h - size) * 0.5f, size, T.ink, label);
+    const float valueW = TextW(value, size);
+    Text(dl, p.x + avail.x - valueW - S(16.0f), p.y + (h - size) * 0.5f, size, valueColor,
+         value);
+}
+
+// ---------------- 外框 ----------------
+void DrawFrame(ImDrawList* dl, const ImVec2& pos, const ImVec2& size) {
+    // 外阴影：ytbl 的 10% 柔和投影
+    for (int i = 6; i >= 1; --i) {
+        const float spread = (float)i * S(2.2f);
+        dl->AddRect(ImVec2(pos.x - spread, pos.y - spread),
+                    ImVec2(pos.x + size.x + spread, pos.y + size.y + spread),
+                    IM_COL32(40, 48, 64, 9), S(28.0f) + spread, 0, S(2.4f));
+    }
+
+    dl->AddRectFilled(pos, ImVec2(pos.x + size.x, pos.y + size.y), T.winBg, S(28.0f));
+
+    // 玻璃高光：顶部往下叠四层，越往下越淡（模拟面积光折射）
+    const float sheenSpan[4] = {0.62f, 0.44f, 0.28f, 0.13f};
+    const float sheenGain[4] = {0.14f, 0.13f, 0.12f, 0.11f};
+    for (int i = 0; i < 4; ++i) {
+        const float h = size.y * sheenSpan[i];
+        dl->PushClipRect(pos, ImVec2(pos.x + size.x, pos.y + h), true);
+        dl->AddRectFilled(pos, ImVec2(pos.x + size.x, pos.y + size.y),
+                          IM_COL32(255, 255, 255, (int)(sheenGain[i] * 255.0f)), S(28.0f));
+        dl->PopClipRect();
+    }
+
+    // 底部厚度：淡灰内阴影
+    const float baseSpan = size.y * 0.20f;
+    dl->PushClipRect(ImVec2(pos.x, pos.y + size.y - baseSpan),
+                     ImVec2(pos.x + size.x, pos.y + size.y), true);
+    dl->AddRectFilled(pos, ImVec2(pos.x + size.x, pos.y + size.y), IM_COL32(150, 160, 180, 12),
+                      S(28.0f));
+    dl->PopClipRect();
+
+    // 描边 + 内高光
+    dl->AddRect(pos, ImVec2(pos.x + size.x, pos.y + size.y), T.winBorder, S(28.0f), 0,
+                S(1.6f));
+    dl->AddRect(ImVec2(pos.x + S(2.0f), pos.y + S(2.0f)),
+                ImVec2(pos.x + size.x - S(2.0f), pos.y + size.y - S(2.0f)), T.innerEdge,
+                S(26.0f), 0, S(1.2f));
+}
+
+// ---------------- 侧栏 ----------------
+// 导航项只画文字与小圆点；选中态是独立的一块高亮玻璃，在 NavLift 里
+// 按弹簧位置统一绘制，切换时整块滑过去，不靠各项自己的亮度硬切。
+constexpr int kNavCount = 4;
+float g_navY[kNavCount] = {0.0f, 0.0f, 0.0f, 0.0f};  // 各导航项在侧栏内的纵向起点
+float g_navTopY = 0.0f;                              // 窗口顶边
+float g_navX = 0.0f;
+float g_navW = 0.0f;
+
+void NavItem(ImDrawList* dl, const char* label, Page page, float x, float& y, float w,
+             float alpha = 1.0f) {
+    const float h = S(46.0f);
+    const ImVec2 p(x, g_navTopY + y);
+    const bool selected = g_menu.page == page;
+
+    dl->AddCircleFilled(ImVec2(p.x + S(22.0f), p.y + h * 0.5f), S(4.0f),
+                        Alpha(selected ? T.ink : T.ink2, alpha), 14);
+    const float textSize = S(18.0f);
+    Text(dl, p.x + S(38.0f), p.y + h * 0.5f - textSize * 0.5f, textSize,
+         Alpha(selected ? T.ink : Alpha(T.ink2, 1.0f), alpha), label);
+
+    if ((int)page < kNavCount) g_navY[page] = y;
+
+    if (HitClick(p, ImVec2(p.x + w, p.y + h))) {
+        if (g_menu.page != page) {
+            g_menu.prevPage = g_menu.page;
+            g_menu.page = page;
+            g_menu.pageT = 0.0f;          // 旧页整块退场，新页从外侧滑入
+            g_menu.pageP = 0.0f;
+            g_menu.liftFrom = g_menu.liftP;  // 高亮块从当前位置接着滑，不跳回上一项
+            g_menu.liftT = 0.0f;
+            g_menu.slide = 0.0f;
+        }
+    }
+    y += h + S(4.0f);
+}
+
+// 选中高亮玻璃：位置跟 g_menu.liftP 走，四项之间滑动切换。
+// 分段插值——「物资」和「设置」之间夹着一个「系统」分组标题，间距比前几项大，
+// 用单一 pitch 会滑到错误高度，必须按相邻两项各自的间距算。
+float NavLiftY() {
+    const float lp = std::clamp(g_menu.liftP, 0.0f, (float)(kNavCount - 1));
+    const int i0 = std::min((int)floorf(lp), kNavCount - 1);
+    const int i1 = std::min(i0 + 1, kNavCount - 1);
+    const float t = lp - (float)i0;
+    return g_navY[i0] + (g_navY[i1] - g_navY[i0]) * t;
+}
+
+void NavLift(ImDrawList* dl, float alpha) {
+    const float h = S(46.0f);
+    const float y = g_navTopY + NavLiftY();
+    const ImVec2 p(g_navX, y);
+    const ImVec2 q(p.x + g_navW, p.y + h);
+    const float radius = S(11.0f);
+
+    for (int i = 3; i >= 1; --i) {
+        const float spread = (float)i * S(1.8f);
+        dl->AddRect(ImVec2(p.x - spread, p.y - spread + S(2.0f)),
+                    ImVec2(q.x + spread, q.y + spread + S(2.0f)),
+                    IM_COL32(56, 66, 88, (int)(13 * alpha)), radius + spread, 0, S(2.0f));
+    }
+    dl->AddRectFilled(p, q, IM_COL32(255, 255, 255, (int)(216 * alpha)), radius);
+    dl->PushClipRect(p, ImVec2(q.x, p.y + h * 0.56f), true);
+    dl->AddRectFilled(p, q, IM_COL32(255, 255, 255, (int)(70 * alpha)), radius);
+    dl->PopClipRect();
+    dl->PushClipRect(ImVec2(p.x, q.y - h * 0.3f), q, true);
+    dl->AddRectFilled(p, q, IM_COL32(150, 160, 180, (int)(14 * alpha)), radius);
+    dl->PopClipRect();
+    dl->AddRect(p, q, IM_COL32(255, 255, 255, (int)(210 * alpha)), radius, 0, S(1.2f));
+    dl->AddRect(ImVec2(p.x + 1.2f, p.y + 1.2f), ImVec2(q.x - 1.2f, q.y - 1.2f),
+                Alpha(T.ink2, 0.6f * alpha), radius - 1.2f, 0, S(1.4f));
+}
+
+void NavGroup(ImDrawList* dl, const char* title, float x, float& y, float topY) {
+    y += S(10.0f);
+    Text(dl, x + S(8.0f), topY + y, S(13.0f), Alpha(T.ink2, 0.8f), title);
+    y += S(22.0f);
+}
+// ---------------- 页面 ----------------
+struct SwitchDef {
+    const char* label;
+    bool Config::*field;
+};
+
+void PageHome(ImDrawList* dl, float w) {
+    SectionLabel(dl, "运行状态");
+
+    char buffer[64];
+    InfoRow(dl, "驱动", DriverReady ? "在线" : "离线", DriverReady ? T.ink : T.ink2, S(46.0f));
+    if (Initialized && dr != nullptr) {
+        std::snprintf(buffer, sizeof(buffer), "PID %d", dr->Pid());
+    } else {
+        std::snprintf(buffer, sizeof(buffer), "未附加");
+    }
+    InfoRow(dl, "游戏进程", buffer, Initialized ? T.ink : T.ink2, S(46.0f));
+    std::snprintf(buffer, sizeof(buffer), "%d 人", VisiblePlayers);
+    InfoRow(dl, "视野内玩家", buffer, T.ink, S(46.0f));
+    std::snprintf(buffer, sizeof(buffer), "%d 件", VisibleLoots);
+    InfoRow(dl, "视野内物资", buffer, T.ink, S(46.0f));
+    std::snprintf(buffer, sizeof(buffer), "%.1f FPS", ImGui::GetIO().Framerate);
+    InfoRow(dl, "渲染帧率", buffer, T.ink2, S(42.0f));
+
+    ImGui::Dummy(ImVec2(w, S(6.0f)));
+    if (ButtonRow(dl, "##init", "初始化绘制", T.acc, S(52.0f))) {
+        Game::Attach();
+    }
+    if (!Initialized) {
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        Text(dl, p.x + S(4.0f), p.y, S(13.0f), T.ink2, StatusText);
+        ImGui::Dummy(ImVec2(w, S(22.0f)));
+    }
+
+    SectionLabel(dl, "调试信息");
+    char line[160];
+    const ImVec2 base = ImGui::GetCursorScreenPos();
+    std::snprintf(line, sizeof(line), "世界 0x%llx  ·  关卡 0x%llx  ·  Actor %d",
+                  (unsigned long long)Uworld, (unsigned long long)Uleve, Count);
+    Text(dl, base.x + S(4.0f), base.y, S(13.0f), T.ink2, line);
+    ImGui::Dummy(ImVec2(w, S(22.0f)));
+
+    const ImVec2 base2 = ImGui::GetCursorScreenPos();
+    std::snprintf(line, sizeof(line), "相机 %.0f, %.0f, %.0f  ·  FOV %.1f  ·  %s",
+                  CameraLocation.x, CameraLocation.y, CameraLocation.z, CameraFov,
+                  Camera::IsReady() ? "就绪" : "未就绪");
+    Text(dl, base2.x + S(4.0f), base2.y, S(13.0f), T.ink2, line);
+    ImGui::Dummy(ImVec2(w, S(22.0f)));
+
+    const ImVec2 base3 = ImGui::GetCursorScreenPos();
+    std::snprintf(line, sizeof(line), "根组件 0x%lx  ·  坐标 0x%lx",
+                  (unsigned long)Offset::RootComponent,
+                  (unsigned long)Offset::RelativeLocation);
+    Text(dl, base3.x + S(4.0f), base3.y, S(13.0f), T.ink2, line);
+    ImGui::Dummy(ImVec2(w, S(22.0f)));
+}
+
+void TwoColumnSwitch(ImDrawList* dl, const char* leftId, const char* leftLabel, bool& left,
+                     const char* rightId, const char* rightLabel, bool* right, float width) {
+    const float gap = S(6.0f);
+    const float cell = (width - gap) * 0.5f;
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const float h = S(46.0f);
+    ImGui::Dummy(ImVec2(width, h + S(2.0f)));
+
+    auto drawCell = [&](float offset, const char* id, const char* label, bool& value) {
+        const ImVec2 q(p.x + offset, p.y);
+        RowBg(dl, q, cell, h);
+        Text(dl, q.x + S(14.0f), q.y + (h - S(16.0f)) * 0.5f, S(16.0f), T.ink, label);
+        const float trackW = S(40.0f);
+        const float trackH = S(22.0f);
+        const float tx = q.x + cell - trackW - S(12.0f);
+        const float ty = q.y + (h - trackH) * 0.5f;
+        const ImGuiID key = ImGui::GetID(id);
+        const float on = Anim(key, value, 16.0f);
+        dl->AddRectFilled(ImVec2(tx, ty), ImVec2(tx + trackW, ty + trackH),
+                          Lerp(IM_COL32(232, 234, 240, 255), IM_COL32(255, 255, 255, 255), on),
+                          trackH * 0.5f);
+        dl->AddRect(ImVec2(tx, ty), ImVec2(tx + trackW, ty + trackH),
+                    IM_COL32(255, 255, 255, 225), trackH * 0.5f, 0, S(1.0f));
+        const float knob = trackH - S(4.0f);
+        const float kx = tx + S(2.0f) + (trackW - knob - S(4.0f)) * on;
+        dl->AddCircleFilled(ImVec2(kx + knob * 0.5f, ty + trackH * 0.5f), knob * 0.5f,
+                            Lerp(IM_COL32(255, 255, 255, 255), T.ink, on), 18);
+        if (HitClick(q, ImVec2(q.x + cell, q.y + h))) {
+            value = !value;
+        }
+    };
+
+    drawCell(0.0f, leftId, leftLabel, left);
+    if (right != nullptr) drawCell(cell + gap, rightId, rightLabel, *right);
+}
+
+void PageDraw(ImDrawList* dl, float w) {
+    Config& settings = ConfigManager::Current;
+    SectionLabel(dl, "绘制项目", "点整行切换");
+
+    const SwitchDef items[] = {
+        {"真人盒子", &Config::Box},      {"人机盒子", &Config::BotBox},
+        {"射线", &Config::Snapline},     {"骨骼", &Config::Skeleton},
+        {"血条", &Config::HealthBar},    {"距离", &Config::Distance},
+        {"名字", &Config::Name},         {"干员", &Config::Operator},
+        {"手持", &Config::Weapon},       {"头/甲", &Config::Armor},
+        {"人数", &Config::PlayerCount},  {"忽略人机", &Config::IgnoreAI},
+    };
+    const int itemCount = (int)(sizeof(items) / sizeof(items[0]));
+    for (int i = 0; i < itemCount; i += 2) {
+        char leftId[32], rightId[32];
+        std::snprintf(leftId, sizeof(leftId), "##sw%d", i);
+        bool& a = settings.*(items[i].field);
+        if (i + 1 < itemCount) {
+            std::snprintf(rightId, sizeof(rightId), "##sw%d", i + 1);
+            bool& b = settings.*(items[i + 1].field);
+            TwoColumnSwitch(dl, leftId, items[i].label, a, rightId, items[i + 1].label, &b, w);
+        } else {
+            TwoColumnSwitch(dl, leftId, items[i].label, a, nullptr, nullptr, nullptr, w);
+        }
+    }
+
+    SectionLabel(dl, "骨骼来源");
+    const float gap = S(6.0f);
+    const float half = (w - gap) * 0.5f;
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const float bh = S(46.0f);
+    ImGui::Dummy(ImVec2(w, bh + S(10.0f)));
+
+    auto drawMode = [&](float offset, const char* label, bool selected, int source) {
+        const ImVec2 q(p.x + offset, p.y);
+        const ImVec2 qe(q.x + half, q.y + bh);
+        for (int i = 3; i >= 1; --i) {
+            const float spread = (float)i * S(1.6f);
+            dl->AddRect(ImVec2(q.x - spread, q.y - spread + S(2.0f)),
+                        ImVec2(qe.x + spread, qe.y + spread + S(2.0f)),
+                        IM_COL32(56, 66, 88, 9), S(11.0f) + spread, 0, S(2.0f));
+        }
+        dl->AddRectFilled(q, qe, IM_COL32(255, 255, 255, selected ? 210 : 165), S(11.0f));
+        dl->PushClipRect(q, ImVec2(qe.x, q.y + bh * 0.55f), true);
+        dl->AddRectFilled(q, qe, IM_COL32(255, 255, 255, 58), S(11.0f));
+        dl->PopClipRect();
+        dl->AddRect(q, qe, IM_COL32(255, 255, 255, 225), S(11.0f), 0, S(1.3f));
+        if (selected) {
+            dl->AddRect(ImVec2(q.x + 1.2f, q.y + 1.2f), ImVec2(qe.x - 1.2f, qe.y - 1.2f),
+                        Alpha(T.ink2, 0.7f), S(10.0f), 0, S(1.5f));
+        }
+        const float size = S(16.0f);
+        const float tw = TextW(label, size);
+        Text(dl, q.x + (half - tw) * 0.5f, q.y + (bh - size) * 0.5f, size, T.ink, label);
+        if (HitClick(q, ImVec2(q.x + half, q.y + bh))) {
+            settings.BoneSource = source;
+        }
+    };
+    drawMode(0.0f, "几何推导", settings.BoneSource == 0, 0);
+    drawMode(half + gap, "手动索引", settings.BoneSource == 1, 1);
+
+    ToggleRow(dl, "骨骼索引标注（校准用）", settings.BoneIndexes, S(46.0f));
+}
+
+void PageLoot(ImDrawList* dl, float w) {
+    Config& settings = ConfigManager::Current;
+    SectionLabel(dl, "物资透视");
+
+    ToggleRow(dl, "启用物资透视", settings.Loot, S(48.0f));
+    if (SliderRow(dl, "扫描范围", settings.LootRange, 5, 200, " m", S(70.0f))) {
+        ESP::LootScanTimeMs = 0;
+    }
+    if (SliderRow(dl, "价格阈值", settings.LootMinPrice, 0, 2000000, "", S(70.0f))) {
+        ESP::LootScanTimeMs = 0;
+    }
+
+    SectionLabel(dl, "显示字段");
+    TwoColumnSwitch(dl, "##lf0", "名称", settings.LootShowName, "##lf1", "价格",
+                    &settings.LootShowPrice, w);
+    TwoColumnSwitch(dl, "##lf2", "距离", settings.LootShowDistance, "##lf3", "仅已知",
+                    &settings.LootRequirePrice, w);
+
+    SectionLabel(dl, "价格表");
+    char info[256];
+    std::snprintf(info, sizeof(info), "价格表 %d 条  ·  已扫描 %zu 条", ItemDB::LoadedCount,
+                  ESP::LootItems.size());
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    ImGui::Dummy(ImVec2(w, S(44.0f) + S(2.0f)));
+    RowBg(dl, p, w, S(44.0f));
+    Text(dl, p.x + S(16.0f), p.y + (S(44.0f) - S(15.0f)) * 0.5f, S(15.0f), T.ink2, info);
+
+    if (ButtonRow(dl, "##reload", "重新加载价格表", 0, S(46.0f))) {
+        ItemDB::Load();
+        ESP::LootScanTimeMs = 0;
+    }
+}
+
+void PageSettings(ImDrawList* dl, float w, bool* running) {
+    Config& settings = ConfigManager::Current;
+    SectionLabel(dl, "渲染");
+
+    if (ToggleRow(dl, "过录制（隐藏悬浮窗）", settings.HideFromCapture, S(48.0f))) {
+        // eSkipScreenshot 只能在创建 surface 时带上: RefreshDisplay 检测到开关
+        // 变化会置 NeedRecreateOverlay, 用新 flag 重建悬浮窗（只重绑 surface
+        // 与交换链, ImGui 上下文保留）。
+        ConfigManager::Save();
+    }
+    SliderRow(dl, "界面帧率", settings.GuiFps, 30, 185, " FPS", S(70.0f));
+    SliderRow(dl, "运动补偿", settings.MotionLeadMs, 0, 40, " ms", S(70.0f));
+
+    SectionLabel(dl, "配置");
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    ImGui::Dummy(ImVec2(w, S(40.0f) + S(2.0f)));
+    RowBg(dl, p, w, S(40.0f));
+    Text(dl, p.x + S(16.0f), p.y + S(12.0f), S(14.0f), T.ink2,
+         "配置写入 /data/dfm_config  ·  Paradise 内核接口");
+
+    if (ButtonRow(dl, "##save", "保存设置", T.acc, S(50.0f))) {
+        ConfigManager::Save();
+    }
+    if (ButtonRow(dl, "##exit", "退出程序", T.err, S(50.0f))) {
+        if (running != nullptr) *running = false;
+    }
+}
+
+}  // namespace
+
+namespace GlassMenu {
+
+void Init() {
+    ApplyTheme(g_menu.style);
+    g_ready = true;
+}
+
+void OnRenderContextChanged() {
+    // 纹理句柄绑在旧的描述符池 / 旧设备上，换窗口重绑或整条重建后必须清空，
+    // 下一帧 EnsureChibiTexture 会自己重新上传。
+    g_chibiTex = nullptr;
+    g_chibiCtx = nullptr;
+    // 菜单位置按新屏宽高重算，避免竖屏后还停在横屏坐标上而出界。
+    g_menu.placed = false;
+}
+
+void SetVisible(bool visible) {
+    if (!visible) {
+        // 收起：只置标志，真正的缩放在 Draw 的收起时间轴里推进。
+        if (g_menu.visible) g_menu.closing = true;
+    } else if (!g_menu.visible) {
+        if (g_menu.closing) {
+            // 收起到一半又按开：从当前视觉进度接着往回推，不跳回 0，
+            // 开合像一根弹簧，什么时候按都能接上：由当前视觉进度反解时间轴。
+            const float from = std::clamp(g_menu.appear, 0.02f, 0.985f);
+            float lo = 0.0f, hi = 1.0f;
+            for (int i = 0; i < 18; ++i) {
+                const float mid = (lo + hi) * 0.5f;
+                if (EaseOpen(mid) < from) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            g_menu.appearLinear = std::clamp((lo + hi) * 0.5f, 0.0f, 1.0f);
+            g_menu.openDur = kToggleDuration;
+        } else {
+            g_menu.appear = 0.0f;
+            g_menu.appearLinear = 0.0f;
+            g_menu.openDur = kToggleDuration;
+        }
+        g_menu.slide = 1.0f;
+        g_menu.pageP = 1.0f;
+        g_menu.pageT = 1.0f;
+        g_menu.liftP = (float)g_menu.page;
+        g_menu.liftFrom = g_menu.liftP;
+        g_menu.liftT = 1.0f;
+        g_menu.closing = false;
+        g_menu.visible = true;  // 与菜单同帧可见，收起时间轴从这一刻起才往回推
+    }
+}
+
+bool Visible() { return g_menu.visible; }
+
+void Draw(bool* main_thread_flag) {
+    if (!g_ready) return;
+    // -DNDEBUG 下 IM_ASSERT 被剥光，ImGui::GetIO() 在 GImGui == NULL 时
+    // 直接解引用空指针。重建/旋转/Shutdown 期间必须原地退回。
+    if (ImGui::GetCurrentContext() == nullptr) return;
+    ImGuiIO& io = ImGui::GetIO();
+    const float screenW = io.DisplaySize.x;
+    const float screenH = io.DisplaySize.y;
+    if (screenW < 4.0f || screenH < 4.0f) return;
+
+    g_scale = std::clamp(std::min(screenW, screenH) / 1080.0f, 0.75f, 1.6f);
+
+    const float dt = std::min(io.DeltaTime, 0.05f);
+    g_animTime += dt;
+
+    if (!g_menu.visible && !g_menu.closing) return;
+
+    // ---- 开合时间轴 ----
+    // appearLinear 是线性时间比例，视觉值只由 EaseOpen 一条曲线决定；
+    // 关的时候把时间轴往回推，同一个 t 取同一个值，所以开与关天然镜像。
+    if (g_menu.closing) {
+        g_menu.appearLinear = std::max(0.0f, g_menu.appearLinear - dt / kToggleDuration);
+        // 与展开侧共用同一取值规则：只保下限，上限放开。
+        // 上限一钳，曲线的过冲段（t 在 0.5~1 之间约 1/4 的时长）全被压成同一个尺寸，
+        // 前几帧看成「点了没反应」。放开后过冲真的弹出来，开合两端都看得见。
+        g_menu.appear = std::max(EaseOpen(g_menu.appearLinear), 0.02f);
+        if (g_menu.appearLinear <= 0.0f) {
+            g_menu.appear = 0.0f;
+            g_menu.appearLinear = 0.0f;
+            g_menu.visible = false;
+            g_menu.closing = false;
+            return;
+        }
+    } else if (g_menu.appearLinear < 1.0f) {
+        g_menu.appearLinear = std::min(1.0f, g_menu.appearLinear + dt / g_menu.openDur);
+        g_menu.appear = std::max(EaseOpen(g_menu.appearLinear), 0.02f);
+    }
+    if (g_menu.slide < 1.0f) {
+        g_menu.slide = std::min(1.0f, g_menu.slide + dt / 0.28f);
+    }
+    // 导航高亮块：从 liftFrom 滑到当前页编号，时间轴走完就停在那儿。
+    if (g_menu.liftT < 1.0f) {
+        g_menu.liftT = std::min(1.0f, g_menu.liftT + dt / kLiftDuration);
+        const float e = EaseLift(g_menu.liftT);
+        g_menu.liftP = g_menu.liftFrom + ((float)g_menu.page - g_menu.liftFrom) * e;
+        if (g_menu.liftT >= 1.0f) g_menu.liftP = (float)g_menu.page;
+    }
+
+    // 切页：0 = 刚切出去，1 = 就位。换页时由 NavItem 把 pageT 清零。
+    if (g_menu.pageT < 1.0f) {
+        g_menu.pageT = std::min(1.0f, g_menu.pageT + dt / kPageDuration);
+        g_menu.pageP = EaseSlide(g_menu.pageT);
+        if (g_menu.pageT >= 1.0f) g_menu.pageP = 1.0f;
+    }
+    ApplyTheme(g_menu.style);
+
+    // 基准尺寸：控件按 S() 的固定基准排，窗口再按开合进度整体缩放，
+    // 锚点固定右上角——开启向左下长出来，关闭沿同一条路径收回去。
+    const float baseW = std::min(S(1170.0f), screenW * 0.94f);
+    const float baseH = std::min(S(850.0f), screenH * 0.92f);
+
+    if (!g_menu.placed) {
+        g_menu.x = (screenW - baseW) * 0.5f;
+        g_menu.y = (screenH - baseH) * 0.5f;
+        g_menu.placed = true;
+    }
+    g_menu.x = std::clamp(g_menu.x, 0.0f, std::max(0.0f, screenW - baseW));
+    g_menu.y = std::clamp(g_menu.y, 0.0f, std::max(0.0f, screenH - baseH));
+
+    // 窗口只按开合进度缩放，控件内部尺寸仍用 S() 的固定基准。
+    // 若把 appear 也塞进 g_animScale，缩小过程中字号会跟着变，字体烘焙
+    // 尺寸趋近 0 会直接断言炸掉；开合只该动窗口框，不动字的磅数。
+    // 只保下限，上限放开——过冲要让窗口真的弹大一点，否则那 1/4 时长的
+    // 曲线被压平，收起和展开的开头都是一段静止画面。
+    const float animScale = std::max(g_menu.appear, 0.02f);
+    const float width = baseW * animScale;
+    const float height = baseH * animScale;
+
+    // 开与关共用右上角锚点：展开是这里向左下长出来，收起是同一路径倒着收回去。
+    // 以前关闭固定左下角，等于换了一条轨迹，看起来就是两套动画。
+    // 过冲时 width 会略大于基准，窗口可能被挤出屏幕，这里再钳一次。
+    float winX = g_menu.x + baseW - width;
+    float winY = g_menu.y;
+    winX = std::clamp(winX, 0.0f, std::max(0.0f, screenW - width));
+    winY = std::clamp(winY, 0.0f, std::max(0.0f, screenH - height));
+
+    const float sideW = width * 0.2479f;
+    const float topH = S(100.0f);
+
+    ImGui::SetNextWindowPos(ImVec2(winX, winY));
+    ImGui::SetNextWindowSize(ImVec2(width, height));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    const ImGuiWindowFlags flags =
+        ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+        ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar |
+        ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoSavedSettings |
+        ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoBringToFrontOnFocus;
+    if (!ImGui::Begin("##dfm_menu", nullptr, flags)) {
+        ImGui::End();
+        ImGui::PopStyleVar(2);
+        return;
+    }
+
+    const ImVec2 pos = ImGui::GetWindowPos();
+    const ImVec2 size = ImGui::GetWindowSize();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+
+    DrawFrame(dl, pos, size);
+    UpdatePetals(dt, size.x, size.y);
+    DrawPetals(dl, pos, size);
+
+    // ---- 顶栏 ----
+    Text(dl, pos.x + S(26.0f), pos.y + S(26.0f), S(30.0f), T.ink, "三角洲行动");
+    Text(dl, pos.x + S(28.0f), pos.y + S(64.0f), S(12.0f), T.ink2,
+         "SAKURA KERNEL  ·  ANIME EDITION");
+
+    const float btnH = S(40.0f);
+    const float closeW = S(40.0f);
+    const float themeW = S(96.0f);
+    const float saveW = S(96.0f);
+    const float rightEdge = pos.x + size.x - S(26.0f);
+    const float btnY = pos.y + S(30.0f);
+    const float gap = S(8.0f);
+
+    auto toolButton = [&](const char* id, const char* label, float bx, float bw,
+                          bool selected) {
+        const ImVec2 p(bx, btnY);
+        ImGui::SetCursorScreenPos(p);
+        ImGui::InvisibleButton(id, ImVec2(bw, btnH));
+        const bool hovered = ImGui::IsItemHovered();
+        const bool clicked = ImGui::IsItemDeactivated() && ImGui::IsItemHovered();
+        const ImVec2 q(p.x + bw, p.y + btnH);
+        // 与面板之间的层次：先投影，再白玻璃，再高光/描边
+        for (int i = 3; i >= 1; --i) {
+            const float spread = (float)i * S(1.6f) * (hovered ? 1.4f : 1.0f);
+            dl->AddRect(ImVec2(p.x - spread, p.y - spread + S(2.0f)),
+                        ImVec2(q.x + spread, q.y + spread + S(2.0f)),
+                        IM_COL32(56, 66, 88, 10), S(9.0f) + spread, 0, S(2.0f));
+        }
+        const int alpha = hovered ? 215 : 185;
+        dl->AddRectFilled(p, q, IM_COL32(255, 255, 255, alpha), S(9.0f));
+        dl->PushClipRect(p, ImVec2(q.x, p.y + btnH * 0.55f), true);
+        dl->AddRectFilled(p, q, IM_COL32(255, 255, 255, 60), S(9.0f));
+        dl->PopClipRect();
+        dl->AddRect(p, q, IM_COL32(255, 255, 255, 230), S(9.0f), 0, S(1.3f));
+        if (selected) {
+            dl->AddRect(ImVec2(p.x + 1.2f, p.y + 1.2f), ImVec2(q.x - 1.2f, q.y - 1.2f),
+                        Alpha(T.ink2, 0.7f), S(8.0f), 0, S(1.4f));
+        }
+        const float tw = TextW(label, S(15.0f));
+        Text(dl, p.x + (bw - tw) * 0.5f, p.y + (btnH - S(15.0f)) * 0.5f, S(15.0f),
+             T.ink, label);
+        return clicked;
+    };
+
+    const float closeX = rightEdge - closeW;
+    const float saveX = closeX - gap - saveW;
+    (void)themeW;
+    if (toolButton("##close", "×", closeX, closeW, false)) {
+        g_menu.closing = true;
+    }
+    if (toolButton("##save", "保存", saveX, saveW, false)) {
+        ConfigManager::Save();
+    }
+
+    // ---- 侧栏 ----
+    const float sideX = pos.x + S(16.0f);
+    const float navW = sideW - S(32.0f);
+    dl->AddLine(ImVec2(pos.x + sideW, pos.y + S(26.0f)),
+                ImVec2(pos.x + sideW, pos.y + size.y - S(26.0f)), T.line, S(1.2f));
+    dl->AddLine(ImVec2(pos.x + sideW + S(26.0f), pos.y + topH),
+                ImVec2(pos.x + size.x - S(26.0f), pos.y + topH), T.line, S(1.2f));
+
+    float navY = S(24.0f);
+    const float navTop = pos.y + topH;
+    g_navTopY = pos.y;
+    g_navX = sideX;
+    g_navW = navW;
+    NavGroup(dl, "主要", sideX, navY, navTop);
+    NavItem(dl, "主页", kHome, sideX, navY, navW);
+    NavItem(dl, "绘制", kDraw, sideX, navY, navW);
+    NavItem(dl, "物资", kLoot, sideX, navY, navW);
+    NavGroup(dl, "系统", sideX, navY, navTop);
+    NavItem(dl, "设置", kSet, sideX, navY, navW);
+    NavLift(dl, 1.0f);
+
+    // 看板娘（侧栏底部）：落定后有一次轻微的竖向回弹，和面板的开合同一拍。
+    const float chibiSquash = 1.0f + sinf(g_menu.appearLinear * 3.14159f) * 0.06f;
+    DrawChibi(dl, pos.x + sideW * 0.5f, pos.y + size.y - S(196.0f), S(1.0f),
+              chibiSquash);
+
+    // 侧栏底部状态
+    const float footerY = pos.y + size.y - S(74.0f);
+    dl->AddCircleFilled(ImVec2(sideX + S(22.0f), footerY + S(26.0f)), S(18.0f),
+                        Alpha(T.field, 0.95f), 28);
+    dl->AddCircleFilled(ImVec2(sideX + S(22.0f), footerY + S(21.0f)), S(6.0f),
+                        DriverReady ? T.ink : T.ink2, 18);
+    Text(dl, sideX + S(46.0f), footerY + S(12.0f), S(15.0f), T.ink,
+         DriverReady ? "驱动在线" : "驱动离线");
+    Text(dl, sideX + S(46.0f), footerY + S(32.0f), S(12.0f), T.ink2,
+         (Initialized && dr != nullptr) ? "已附加游戏" : "等待附加");
+
+    // ---- 内容区 ----
+    const float contentX = pos.x + sideW + S(28.0f);
+    const float contentY = pos.y + topH + S(20.0f);
+    const float contentW = size.x - sideW - S(56.0f);
+    const float contentH = size.y - topH - S(36.0f);
+
+    ImGui::SetCursorScreenPos(ImVec2(contentX, contentY));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
+    ImGui::BeginChild("##page", ImVec2(contentW, contentH), false,
+                      ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar |
+                          ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::SetScrollY(0.0f);
+    {
+        const ImVec2 base = ImGui::GetCursorScreenPos();
+        const ImVec2 contentMax(base.x + contentW, base.y + contentH);
+        const float p = std::clamp(g_menu.pageP, 0.0f, 1.0f);
+        const float shift = contentW * 0.34f;  // 横扫距离：够明显，又不至于晃眼
+
+        // 拼接式横扫：分界线从右边界往左推，旧页占左边、新页占右边，
+        // 两页内容都按同一个位移量平移，拼起来就是整页横移。
+        // 早先用两页叠画 + ImGuiStyleVar_Alpha 做淡出，但自绘 draw list
+        // 不吃那个样式变量，结果两页直接糊在一起。
+        if (p < 0.999f) {
+            const float splitX = base.x + shift * (1.0f - p);
+            ImGui::PushClipRect(base, ImVec2(splitX, contentMax.y), true);
+            ImGui::PushID(101);
+            ImGui::SetCursorScreenPos(ImVec2(base.x - shift * p, base.y));
+            DrawPageContent(g_menu.prevPage, contentW, main_thread_flag);
+            ImGui::PopID();
+            ImGui::PopClipRect();
+
+            ImGui::PushClipRect(ImVec2(splitX, base.y), contentMax, true);
+            ImGui::PushID(1);
+            ImGui::SetCursorScreenPos(ImVec2(splitX, base.y));
+            DrawPageContent(g_menu.page, contentW, main_thread_flag);
+            ImGui::PopID();
+            ImGui::PopClipRect();
+        } else {
+            ImGui::PushID(1);
+            ImGui::SetCursorScreenPos(base);
+            DrawPageContent(g_menu.page, contentW, main_thread_flag);
+            ImGui::PopID();
+        }
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+
+    // ---- 拖动：顶栏空白处按住平移 ----
+    const ImVec2 dragA(pos.x + sideW + S(20.0f), pos.y);
+    const ImVec2 dragB(saveX - S(8.0f), pos.y + topH);
+    if (ImGui::IsMouseDown(ImGuiMouseButton_Left) && !g_menu.dragging
+        && ImGui::IsMouseHoveringRect(dragA, dragB)) {
+        g_menu.dragging = true;
+    }
+    if (g_menu.dragging) {
+        g_menu.x += io.MouseDelta.x;
+        g_menu.y += io.MouseDelta.y;
+        if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) g_menu.dragging = false;
+    }
+
+    ImGui::End();
+    ImGui::PopStyleVar(2);
+}
+
+#ifdef DFM_ANIM_PROBE
+void ProbeAnim(AnimProbe* out) {
+    if (out == nullptr) return;
+    out->appear = g_menu.appear;
+    out->appearLinear = g_menu.appearLinear;
+    out->pageP = g_menu.pageP;
+    out->liftY = NavLiftY();
+    out->navY0 = g_navY[0];
+    out->lift = g_menu.liftP;
+}
+#endif
+
+}  // namespace GlassMenu

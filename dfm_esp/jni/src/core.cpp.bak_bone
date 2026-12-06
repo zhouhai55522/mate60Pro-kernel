@@ -1,0 +1,1698 @@
+#include "camera.h"
+#include "bone.h"
+#include "player.h"
+#include "game.h"
+#include "config.h"
+#include "platform.h"
+#include "globals.h"
+#include "offsets.h"
+#include "memory.h"
+#include "itemdb.h"
+#include "names.h"
+#include "dfm/dfm_db.h"
+
+#include "TouchHelperA.h"
+#include "embedded_assets.h"
+#include "imgui_internal.h"
+#include "GraphicsManager.h"
+#include "glass_menu.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstring>
+#include <thread>
+#include <unistd.h>
+#include <android/log.h>
+#include <fcntl.h>
+
+namespace Camera {
+
+    Projection Current;
+
+    Matrix RotationToMatrix(const Rotator &rotation) {
+        const float pitch = Angle::ToRadians(rotation.Pitch);
+        const float yaw = Angle::ToRadians(rotation.Yaw);
+        const float roll = Angle::ToRadians(rotation.Roll);
+
+        const float SP = sinf(pitch), CP = cosf(pitch);
+        const float SY = sinf(yaw), CY = cosf(yaw);
+        const float SR = sinf(roll), CR = cosf(roll);
+
+        Matrix m;
+
+        m.M[0][0] = CP * CY;
+        m.M[0][1] = CP * SY;
+        m.M[0][2] = SP;
+        m.M[0][3] = 0.0f;
+
+        m.M[1][0] = SR * SP * CY - CR * SY;
+        m.M[1][1] = SR * SP * SY + CR * CY;
+        m.M[1][2] = -SR * CP;
+        m.M[1][3] = 0.0f;
+
+        m.M[2][0] = -(CR * SP * CY + SR * SY);
+        m.M[2][1] = CY * SR - CR * SP * SY;
+        m.M[2][2] = CR * CP;
+        m.M[2][3] = 0.0f;
+
+        m.M[3][0] = 0.0f;
+        m.M[3][1] = 0.0f;
+        m.M[3][2] = 0.0f;
+        m.M[3][3] = 1.0f;
+
+        return m;
+    }
+
+    static float AngleDeltaShortest(float current, float previous) {
+        float delta = std::fmod(current - previous, 360.0f);
+        if (delta > 180.0f) delta -= 360.0f;
+        if (delta < -180.0f) delta += 360.0f;
+        return delta;
+    }
+
+    void Setup(const ViewInfo &info, float screenWidth, float screenHeight) {
+        static ViewInfo previous{};
+        static std::chrono::steady_clock::time_point previousTime{};
+        static bool hasPrevious = false;
+
+        if (!info.IsValid() || screenWidth <= 0.0f || screenHeight <= 0.0f) {
+            hasPrevious = false;
+            Current.Ready = false;
+            return;
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        const int leadMs = std::clamp(ConfigManager::Current.MotionLeadMs, 0, 40);
+
+        ViewInfo view = info;
+
+        if (leadMs > 0 && hasPrevious) {
+            const double elapsed =
+                std::chrono::duration<double>(now - previousTime).count();
+
+            if (elapsed > 0.001 && elapsed < 0.1) {
+                const float lead = static_cast<float>(leadMs) / 1000.0f;
+                const float inverse = 1.0f / static_cast<float>(elapsed);
+
+                const Vec3 linear = (info.Location - previous.Location) * inverse;
+                view.Location = info.Location + linear * lead;
+
+                view.Rotation.Pitch += AngleDeltaShortest(
+                                           info.Rotation.Pitch,
+                                           previous.Rotation.Pitch) *
+                                       inverse * lead;
+                view.Rotation.Yaw += AngleDeltaShortest(
+                                         info.Rotation.Yaw,
+                                         previous.Rotation.Yaw) *
+                                     inverse * lead;
+                view.Rotation.Roll += AngleDeltaShortest(
+                                          info.Rotation.Roll,
+                                          previous.Rotation.Roll) *
+                                      inverse * lead;
+
+                view.Rotation.Pitch =
+                    std::clamp(view.Rotation.Pitch, -89.0f, 89.0f);
+                view.Rotation.Yaw = Angle::Normalize(view.Rotation.Yaw);
+
+                view.Fov = std::clamp(
+                    view.Fov + (info.Fov - previous.Fov) * inverse * lead, 1.0f,
+                    179.0f);
+            }
+        }
+
+        previous = info;
+        previousTime = now;
+        hasPrevious = true;
+
+        const Matrix m = RotationToMatrix(view.Rotation);
+
+        Current.AxisX = Vec3(m.M[0][0], m.M[0][1], m.M[0][2]);
+        Current.AxisY = Vec3(m.M[1][0], m.M[1][1], m.M[1][2]);
+        Current.AxisZ = Vec3(m.M[2][0], m.M[2][1], m.M[2][2]);
+
+        Current.Location = view.Location;
+        Current.HalfWidth = screenWidth * 0.5f;
+        Current.HalfHeight = screenHeight * 0.5f;
+
+        const float halfFov = tanf(view.Fov * (PI / 360.0f));
+        if (!(halfFov > 0.0f) || !std::isfinite(halfFov)) {
+            Current.Ready = false;
+            return;
+        }
+
+        Current.Scale = Current.HalfWidth / halfFov;
+        Current.Ready = std::isfinite(Current.Scale) && Current.Scale > 0.0f;
+    }
+}
+
+Matrix TransformToMatrix(const BoneTransform &transform) {
+    Matrix m;
+
+    m.M[3][0] = transform.Translation.x;
+    m.M[3][1] = transform.Translation.y;
+    m.M[3][2] = transform.Translation.z;
+
+    const float x2 = transform.Rotation.x + transform.Rotation.x;
+    const float y2 = transform.Rotation.y + transform.Rotation.y;
+    const float z2 = transform.Rotation.z + transform.Rotation.z;
+
+    const float xx2 = transform.Rotation.x * x2;
+    const float yy2 = transform.Rotation.y * y2;
+    const float zz2 = transform.Rotation.z * z2;
+
+    m.M[0][0] = (1.0f - (yy2 + zz2)) * transform.Scale3D.x;
+    m.M[1][1] = (1.0f - (xx2 + zz2)) * transform.Scale3D.y;
+    m.M[2][2] = (1.0f - (xx2 + yy2)) * transform.Scale3D.z;
+
+    const float yz2 = transform.Rotation.y * z2;
+    const float wx2 = transform.Rotation.w * x2;
+    m.M[2][1] = (yz2 - wx2) * transform.Scale3D.z;
+    m.M[1][2] = (yz2 + wx2) * transform.Scale3D.y;
+
+    const float xy2 = transform.Rotation.x * y2;
+    const float wz2 = transform.Rotation.w * z2;
+    m.M[1][0] = (xy2 - wz2) * transform.Scale3D.y;
+    m.M[0][1] = (xy2 + wz2) * transform.Scale3D.x;
+
+    const float xz2 = transform.Rotation.x * z2;
+    const float wy2 = transform.Rotation.w * y2;
+    m.M[2][0] = (xz2 + wy2) * transform.Scale3D.z;
+    m.M[0][2] = (xz2 - wy2) * transform.Scale3D.x;
+
+    m.M[0][3] = 0.0f;
+    m.M[1][3] = 0.0f;
+    m.M[2][3] = 0.0f;
+    m.M[3][3] = 1.0f;
+
+    return m;
+}
+
+Matrix MultiplyMatrix(const Matrix &left, const Matrix &right) {
+    Matrix result;
+
+    for (int row = 0; row < 4; ++row) {
+        for (int col = 0; col < 4; ++col) {
+            float sum = 0.0f;
+            for (int k = 0; k < 4; ++k) {
+                sum += left.M[row][k] * right.M[k][col];
+            }
+            result.M[row][col] = sum;
+        }
+    }
+
+    return result;
+}
+
+Vec3 MatrixPosition(const Matrix &matrix) {
+    return Vec3(matrix.M[3][0], matrix.M[3][1], matrix.M[3][2]);
+}
+
+Vec3 BoneLocalToWorld(const BoneTransform &bone,
+                      const Matrix &componentMatrix) {
+    return MatrixPosition(
+        MultiplyMatrix(TransformToMatrix(bone), componentMatrix));
+}
+
+namespace Skeleton {
+
+    static bool PlausibleTransform(const BoneTransform &transform) {
+        return std::isfinite(transform.Translation.x) &&
+               std::isfinite(transform.Translation.y) &&
+               std::isfinite(transform.Translation.z) &&
+               std::isfinite(transform.Rotation.x) &&
+               std::isfinite(transform.Rotation.y) &&
+               std::isfinite(transform.Rotation.z) &&
+               std::isfinite(transform.Rotation.w) &&
+               std::isfinite(transform.Scale3D.x) &&
+               std::isfinite(transform.Scale3D.y) &&
+               std::isfinite(transform.Scale3D.z);
+    }
+
+    bool ReadRawBones(Reader *reader, uint64_t mesh, const Vec3 &root,
+                      RawBones &out) {
+        out = RawBones{};
+        if (reader == nullptr || mesh < Offset::MinValidPointer) return false;
+
+        BoneTransform component;
+        if (!reader->Read(mesh + Offset::Mesh_ComponentToWorld, component)) {
+            return false;
+        }
+        if (!PlausibleTransform(component)) return false;
+
+        int32_t selector = 0;
+        reader->Read(mesh + Offset::Mesh_BoneSelector, selector);
+        if (selector < 0 || selector >= Offset::BoneArraySlots) selector = 0;
+
+        const Matrix componentMatrix = TransformToMatrix(component);
+        const size_t stride = static_cast<size_t>(Offset::BoneStride);
+
+        // 候选: 0x750 起两组 TArray 头, 每个头再按 selector / 反向槽尝试。
+        const uint64_t bases[2] = {
+            static_cast<uint64_t>(Offset::Mesh_BoneArrayBase),
+            static_cast<uint64_t>(Offset::Mesh_BoneArrayBase) +
+                static_cast<uint64_t>(Offset::BoneArraySlots) *
+                    Offset::Mesh_BoneArrayStride,
+        };
+
+        struct Candidate {
+            uint64_t data = 0;
+            int32_t count = 0;
+            int slot = -1;
+            uint64_t header = 0;
+        };
+
+        Candidate candidates[4];
+        int candidateCount = 0;
+
+        for (int b = 0; b < 2; ++b) {
+            for (int s = 0; s < Offset::BoneArraySlots; ++s) {
+                const int slot = (selector + s) % Offset::BoneArraySlots;
+                const uint64_t header = mesh + bases[b] +
+                                        static_cast<uint64_t>(slot) *
+                                            Offset::Mesh_BoneArrayStride;
+
+                uint64_t data = 0;
+                int32_t count = 0;
+                if (!reader->Read(header, data)) continue;
+                if (!reader->Read(header + 8, count)) continue;
+                if (data < Offset::MinValidPointer ||
+                    data > Offset::MaxValidPointer) {
+                    continue;
+                }
+                if (count <= 0 || count > Offset::MaxBoneCount) continue;
+
+                Candidate &candidate = candidates[candidateCount++];
+                candidate.data = data;
+                candidate.count = count;
+                candidate.slot = slot;
+                candidate.header = header;
+            }
+        }
+
+        if (candidateCount == 0) return false;
+
+        RawBones best;
+        float bestScore = -1.0f;
+
+        for (int i = 0; i < candidateCount; ++i) {
+            const Candidate &candidate = candidates[i];
+            const size_t total = stride * static_cast<size_t>(candidate.count);
+
+            std::vector<uint8_t> raw(total);
+            if (!reader->Read(candidate.data, raw.data(), total)) continue;
+
+            RawBones current;
+            current.Local.resize(static_cast<size_t>(candidate.count));
+            current.World.resize(static_cast<size_t>(candidate.count));
+
+            for (int32_t k = 0; k < candidate.count; ++k) {
+                std::memcpy(&current.Local[static_cast<size_t>(k)],
+                            raw.data() + static_cast<size_t>(k) * stride,
+                            sizeof(BoneTransform));
+            }
+            for (int32_t k = 0; k < candidate.count; ++k) {
+                current.World[static_cast<size_t>(k)] = BoneLocalToWorld(
+                    current.Local[static_cast<size_t>(k)], componentMatrix);
+            }
+
+            current.ComponentMatrix = componentMatrix;
+            current.Selector = candidate.slot;
+            current.Valid = true;
+
+            // 自评分: 骨骼包围盒应该是一个人的尺寸
+            float selfScore = 0.0f;
+            if (current.World.size() >= 8) {
+                Vec3 low = current.World[0];
+                Vec3 high = current.World[0];
+                for (const Vec3 &point : current.World) {
+                    low.x = std::min(low.x, point.x);
+                    low.y = std::min(low.y, point.y);
+                    low.z = std::min(low.z, point.z);
+                    high.x = std::max(high.x, point.x);
+                    high.y = std::max(high.y, point.y);
+                    high.z = std::max(high.z, point.z);
+                }
+                const float height = high.z - low.z;
+                const float spanX = high.x - low.x;
+                const float spanY = high.y - low.y;
+                if (std::isfinite(height) && std::isfinite(spanX) &&
+                    std::isfinite(spanY) && height > 60.0f && height < 320.0f &&
+                    spanX < 400.0f && spanY < 400.0f) {
+                    selfScore = 1.0f;
+                }
+            }
+
+            // 组件空间校验: 骨骼应围绕角色根部
+            float rootScore = 0.0f;
+            if (!root.IsZero()) {
+                int inside = 0;
+                for (const Vec3 &point : current.World) {
+                    const float dz = point.z - root.z;
+                    const float dx = point.x - root.x;
+                    const float dy = point.y - root.y;
+                    if (dz > -60.0f && dz < 260.0f &&
+                        dx * dx + dy * dy < 300.0f * 300.0f) {
+                        ++inside;
+                    }
+                }
+                rootScore = static_cast<float>(inside) /
+                            static_cast<float>(current.World.size());
+            }
+
+            const float score = root.IsZero()
+                                    ? selfScore
+                                    : rootScore * 0.7f + selfScore * 0.3f;
+
+            if (score > bestScore) {
+                bestScore = score;
+                best = std::move(current);
+            }
+
+            if (score >= 0.5f) break;
+        }
+
+        if (!best.Valid) return false;
+        if (bestScore < 0.2f) return false;
+
+        out = std::move(best);
+        return true;
+    }
+
+    // side: -1 只在中心左侧找, +1 只在右侧, 0 不限
+    static Vec3 NearestBone(const std::vector<Vec3> &world, const Vec3 &target,
+                            float maxDistance, int side, float centerX,
+                            int &indexOut) {
+        indexOut = -1;
+        float best = maxDistance >= 0.0f ? maxDistance : 1.0e9f;
+        Vec3 result = target;
+
+        for (size_t i = 0; i < world.size(); ++i) {
+            if (side < 0 && world[i].x > centerX) continue;
+            if (side > 0 && world[i].x < centerX) continue;
+
+            const float distance = Vec3::Distance(world[i], target);
+            if (distance < best) {
+                best = distance;
+                indexOut = static_cast<int>(i);
+                result = world[i];
+            }
+        }
+
+        return result;
+    }
+
+    // 用"人体理论位置 -> 最近真实骨骼"填 15 个关键点。
+    // 这样画出来的是真实骨骼坐标, 而不是凭空插值。
+    void DerivePose(const RawBones &bones, const Vec3 &root, float halfHeight,
+                    float yawDeg, Pose &out) {
+        (void) yawDeg;
+        out = Pose{};
+        if (!bones.Valid || bones.World.empty()) return;
+
+        float height = halfHeight * 2.0f;
+        if (!std::isfinite(height) || height < 80.0f || height > 260.0f) {
+            height = 180.0f;
+        }
+
+        // root 是角色中心(胶囊中心), 理论点以脚底为原点生成
+        const Vec3 foot(root.x, root.y, root.z - height * 0.5f);
+        const Vec3 right(1.0f, 0.0f, 0.0f);
+
+        auto at = [&](float sideRatio, float upRatio) {
+            return Vec3(foot.x + right.x * sideRatio * height, foot.y,
+                        foot.z + upRatio * height);
+        };
+
+        // 过滤掉离角色很远的骨骼(武器/场景骨骼), 否则最近点会吸到身体外
+        std::vector<Vec3> candidates;
+        candidates.reserve(bones.World.size());
+        const float maxRadius = height * 1.0f;
+        for (const Vec3 &point : bones.World) {
+            if (!point.IsFinite()) continue;
+            if (Vec3::Distance(point, root) > maxRadius) continue;
+            candidates.push_back(point);
+        }
+        if (candidates.size() < 8) candidates = bones.World;
+
+        const float searchRadius = height * 0.18f;
+        const float centerX = foot.x;
+
+        struct Target {
+            int key;
+            Vec3 position;
+            int side;
+        };
+
+        // 手臂按 T-pose 附近放宽, 左右分侧搜索, 避免手骨吸到身体/对侧
+        const Target targets[KeyCount] = {
+            {KeyHead, at(0.0f, Ratios.Head), 0},
+            {KeyChest, at(0.0f, Ratios.Chest), 0},
+            {KeyPelvis, at(0.0f, Ratios.Pelvis), 0},
+            {KeyLShoulder, at(-0.13f, 0.815f), -1},
+            {KeyLElbow, at(-0.22f, 0.71f), -1},
+            {KeyLWrist, at(-0.32f, 0.62f), -1},
+            {KeyRShoulder, at(0.13f, 0.815f), 1},
+            {KeyRElbow, at(0.22f, 0.71f), 1},
+            {KeyRWrist, at(0.32f, 0.62f), 1},
+            {KeyLThigh, at(-Ratios.HipHalfWidth, Ratios.Thigh), -1},
+            {KeyLKnee, at(-Ratios.HipHalfWidth, Ratios.Knee), -1},
+            {KeyLAnkle, at(-Ratios.HipHalfWidth, Ratios.Ankle), -1},
+            {KeyRThigh, at(Ratios.HipHalfWidth, Ratios.Thigh), 1},
+            {KeyRKnee, at(Ratios.HipHalfWidth, Ratios.Knee), 1},
+            {KeyRAnkle, at(Ratios.HipHalfWidth, Ratios.Ankle), 1},
+        };
+
+        for (const Target &target : targets) {
+            int index = -1;
+            Vec3 point = NearestBone(candidates, target.position, searchRadius,
+                                     target.side, centerX, index);
+
+            // 吸附结果必须落在身体范围内, 否则退回理论点
+            if (Vec3::Distance(point, root) > height * 0.65f) {
+                point = target.position;
+                index = -1;
+            }
+
+            out.Points[target.key] = point;
+            out.Sources[target.key] = index;
+        }
+
+        out.Valid = true;
+        out.BoneCount = static_cast<int>(bones.World.size());
+        out.Selector = bones.Selector;
+    }
+
+    void AlignToCenter(RawBones &bones, const Vec3 &center, float halfHeight) {
+        if (bones.World.empty() || !center.IsFinite()) return;
+
+        float minZ = bones.World[0].z;
+        for (const Vec3 &point : bones.World) {
+            minZ = std::min(minZ, point.z);
+        }
+        if (!std::isfinite(minZ)) return;
+
+        const float expectedMin = center.z - halfHeight;
+        const float delta = expectedMin - minZ;
+
+        // 只往下修: 骨骼整体偏高(中心原点被当成脚底)才平移。
+        // 正确时 delta≈0; 骨骼里有比脚更低的武器骨时 delta>0, 不动。
+        if (delta > -15.0f) return;
+        if (delta < -260.0f) return;
+
+        for (Vec3 &point : bones.World) {
+            point.z += delta;
+        }
+    }
+
+    void BuildPose(const RawBones &bones, const Vec3 &root, float halfHeight,
+                   float yawDeg, Pose &out) {
+        DerivePose(bones, root, halfHeight, yawDeg, out);
+        if (!out.Valid) return;
+
+        // 手动索引覆盖
+        for (int k = 0; k < KeyCount; ++k) {
+            const int index = ManualBones[k];
+            if (index < 0) continue;
+            if (static_cast<size_t>(index) >= bones.World.size()) continue;
+            out.Points[k] = bones.World[static_cast<size_t>(index)];
+            out.Sources[k] = index;
+        }
+    }
+}
+
+namespace Player {
+
+    bool IsValidPointer(uint64_t address) {
+        return address > Offset::MinValidPointer &&
+               address < Offset::MaxValidPointer && (address % 4) == 0;
+    }
+
+    bool ReadArmors(Reader *reader, uint64_t pawn, Entity &out) {
+        out.Armors.clear();
+        out.HeadLevel = 0;
+        out.BodyLevel = 0;
+
+        if (reader == nullptr || pawn < Offset::MinValidPointer) return false;
+
+        uint64_t equipValue = 0;
+        if (!reader->Read(pawn + Offset::EquipComp, equipValue)) return false;
+
+        // 组件可能是对象指针, 也可能是内联缓存: 两种基址都试
+        uintptr_t bases[2] = {0, 0};
+        int baseCount = 0;
+
+        if (equipValue >= Offset::MinValidPointer &&
+            equipValue <= Offset::MaxValidPointer) {
+            bases[baseCount++] = static_cast<uintptr_t>(equipValue);
+        }
+        if (equipValue != 0) {
+            bases[baseCount++] = pawn + Offset::EquipComp;
+        }
+        if (baseCount == 0) return false;
+
+        for (int b = 0; b < baseCount; ++b) {
+            const uintptr_t equip = bases[b];
+
+            uint64_t data = 0;
+            int32_t count = 0;
+            if (!reader->Read(equip + Offset::Equip_ArmorArray, data)) continue;
+            if (!reader->Read(equip + Offset::Equip_ArmorArray + 8, count)) {
+                count = 0;
+            }
+
+            if (data < Offset::MinValidPointer ||
+                data > Offset::MaxValidPointer) {
+                continue;
+            }
+            if (count <= 0 || count > Offset::MaxEquipSlots) {
+                count = Offset::MaxEquipSlots;
+            }
+
+            std::vector<ArmorSlot> slots;
+            for (int32_t i = 0; i < count; ++i) {
+                const uint64_t address =
+                    data + static_cast<uint64_t>(i) * Offset::ArmorInfo_Stride;
+
+                uint8_t buffer[Offset::ArmorInfo_Stride] = {};
+                if (!reader->Read(address, buffer, sizeof(buffer))) break;
+
+                ArmorSlot slot;
+                std::memcpy(&slot.Type, buffer + Offset::ArmorInfo_Type, 4);
+                std::memcpy(&slot.ItemId, buffer + Offset::ArmorInfo_ItemID, 4);
+                std::memcpy(&slot.Durability,
+                            buffer + Offset::ArmorInfo_Durability, 4);
+                std::memcpy(&slot.MaxDurability,
+                            buffer + Offset::ArmorInfo_MaxDurability, 4);
+                std::memcpy(&slot.Level, buffer + Offset::ArmorInfo_Level, 4);
+
+                if (slot.ItemId == 0) continue;
+                if (slot.ItemId > 0x10000000u) continue;
+                if (slot.Level < 0 || slot.Level > 10) continue;
+                if (slot.Durability < 0 || slot.Durability > 500000) continue;
+                if (slot.MaxDurability < 0 ||
+                    slot.MaxDurability > 500000) {
+                    continue;
+                }
+
+                slots.push_back(slot);
+            }
+
+            if (slots.empty()) continue;
+
+            out.Armors = std::move(slots);
+
+            // 头盔 / 护甲等级: 类型 0 当头盔、1 当护甲; 类型无效时按槽位顺序。
+            int bestHead = 0;
+            int bestBody = 0;
+            for (const ArmorSlot &slot : out.Armors) {
+                if (slot.Level <= 0) continue;
+                if (slot.Type == 0) {
+                    bestHead = std::max(bestHead, slot.Level);
+                } else if (slot.Type == 1) {
+                    bestBody = std::max(bestBody, slot.Level);
+                }
+            }
+
+            if (bestHead == 0 && bestBody == 0) {
+                int index = 0;
+                for (const ArmorSlot &slot : out.Armors) {
+                    if (slot.Level <= 0) continue;
+                    if (index == 0) {
+                        bestHead = slot.Level;
+                    } else {
+                        bestBody = slot.Level;
+                    }
+                    ++index;
+                }
+            }
+
+            out.HeadLevel = bestHead;
+            out.BodyLevel = bestBody;
+            return true;
+        }
+
+        return false;
+    }
+
+    // ---- 干员名标定 ----
+    // 数据包没给干员偏移, ii 只给了代号表 (2100654105 .. 2100654131)。做法:
+    // 第一次遇到真人时在 PlayerState / Pawn 前段按 4 字节扫一遍, 命中干员表就
+    // 记住 (基准 + 偏移) 并写 logcat; 之后每次按偏移直读。失败 30 秒冷却。
+    static int32_t g_heroOffset = -2; // -2 未标定, -1 上次失败, >=0 已标定
+    static bool g_heroFromPawn = false;
+    static uint64_t g_heroProbeTimeMs = 0;
+
+    static uint64_t HeroClockMs() {
+        using namespace std::chrono;
+        return static_cast<uint64_t>(
+            duration_cast<milliseconds>(steady_clock::now().time_since_epoch())
+                .count());
+    }
+
+    bool ProbeHero(Reader *reader, Entity &out) {
+        if (reader == nullptr) return false;
+
+        if (g_heroOffset >= 0) {
+            const uint64_t base = g_heroFromPawn ? out.Address : out.PlayerState;
+            if (base < Offset::MinValidPointer ||
+                base > Offset::MaxValidPointer) {
+                return false;
+            }
+            int32_t code = 0;
+            if (!reader->Read(base + static_cast<uintptr_t>(g_heroOffset),
+                              code)) {
+                return false;
+            }
+            if (!DFM::IsKnownHero(code)) return false;
+            out.HeroId = code;
+            if (const std::string *name = DFM::HeroName(code)) {
+                out.HeroName = *name;
+            }
+            return true;
+        }
+
+        const uint64_t now = HeroClockMs();
+        if (g_heroOffset == -1 && now - g_heroProbeTimeMs < 30000) return false;
+        if (g_heroProbeTimeMs != 0 && now - g_heroProbeTimeMs < 3000) {
+            return false;
+        }
+        g_heroProbeTimeMs = now;
+
+        struct Candidate {
+            uint64_t base;
+            bool fromPawn;
+            uintptr_t limit;
+        };
+        const Candidate candidates[] = {
+            {out.PlayerState, false, 0x800},
+            {out.Address, true, 0x1400},
+        };
+
+        for (const Candidate &candidate : candidates) {
+            if (candidate.base < Offset::MinValidPointer ||
+                candidate.base > Offset::MaxValidPointer) {
+                continue;
+            }
+            for (uintptr_t off = 0; off <= candidate.limit; off += 4) {
+                int32_t code = 0;
+                if (!reader->Read(candidate.base + off, code)) continue;
+                if (!DFM::IsKnownHero(code)) continue;
+
+                g_heroOffset = static_cast<int32_t>(off);
+                g_heroFromPawn = candidate.fromPawn;
+                out.HeroId = code;
+                if (const std::string *name = DFM::HeroName(code)) {
+                    out.HeroName = *name;
+                }
+                __android_log_print(
+                    ANDROID_LOG_INFO, "DFM_HERO",
+                    "干员偏移标定: %s+0x%lx code=%d name=%s",
+                    candidate.fromPawn ? "pawn" : "ps",
+                    static_cast<unsigned long>(off), code,
+                    out.HeroName.c_str());
+                return true;
+            }
+        }
+
+        g_heroOffset = -1;
+        __android_log_print(ANDROID_LOG_INFO, "DFM_HERO",
+                            "PlayerState/Pawn 前段没有干员代号, 30 秒后重试");
+        return false;
+    }
+
+    // 根坐标不可用时, 用骨骼包围盒兜底定位 (只依赖 Mesh)
+    bool BuildEntityFromBones(Reader *reader, uint64_t pawn, Entity &out) {
+        out = Entity{};
+        if (reader == nullptr || !IsValidPointer(pawn)) return false;
+
+        uint64_t mesh = 0;
+        if (!reader->Read(pawn + Offset::Mesh, mesh)) return false;
+        if (!IsValidPointer(mesh)) return false;
+
+        // 优先用 Mesh 的 ComponentToWorld 平移 (渲染数据, 通常不加密)
+        BoneTransform component;
+        if (reader->Read(mesh + Offset::Mesh_ComponentToWorld, component) &&
+            std::isfinite(component.Translation.x) &&
+            std::isfinite(component.Translation.y) &&
+            std::isfinite(component.Translation.z) &&
+            !component.Translation.IsZero()) {
+            float halfHeight = 0.0f;
+            uint64_t capsule = 0;
+            if (reader->Read(pawn + Offset::CapsuleComponent, capsule) &&
+                capsule >= Offset::MinValidPointer) {
+                reader->Read(capsule + Offset::CapsuleHalfHeight, halfHeight);
+            }
+            if (!std::isfinite(halfHeight) || halfHeight < 10.0f ||
+                halfHeight > 400.0f) {
+                halfHeight = 90.0f;
+            }
+
+            out.Address = pawn;
+            out.Mesh = mesh;
+            out.WorldLocation = component.Translation;
+            out.CapsuleHalfHeight = halfHeight;
+            return true;
+        }
+
+        Skeleton::RawBones bones;
+        if (!Skeleton::ReadRawBones(reader, mesh, Vec3::Zero(), bones)) {
+            return false;
+        }
+        if (bones.World.size() < 8) return false;
+
+        Vec3 low = bones.World[0];
+        Vec3 high = bones.World[0];
+        for (const Vec3 &point : bones.World) {
+            low.x = std::min(low.x, point.x);
+            low.y = std::min(low.y, point.y);
+            low.z = std::min(low.z, point.z);
+            high.x = std::max(high.x, point.x);
+            high.y = std::max(high.y, point.y);
+            high.z = std::max(high.z, point.z);
+        }
+
+        const float height = high.z - low.z;
+        if (!std::isfinite(height) || height < 60.0f || height > 320.0f) {
+            return false;
+        }
+
+        out.Address = pawn;
+        out.Mesh = mesh;
+        // 统一语义: WorldLocation 是角色中心, 不是脚底
+        out.WorldLocation =
+            Vec3((low.x + high.x) * 0.5f, (low.y + high.y) * 0.5f,
+                 (low.z + high.z) * 0.5f);
+        out.CapsuleHalfHeight = std::clamp(height * 0.5f, 50.0f, 150.0f);
+        return true;
+    }
+
+    bool ReadEntity(Reader *reader, uint64_t pawn, Entity &out, bool full) {
+        out = Entity{};
+        if (reader == nullptr || !IsValidPointer(pawn)) return false;
+
+        uint64_t root = 0;
+        if (!reader->Read(pawn + Offset::RootComponent, root)) return false;
+        if (!IsValidPointer(root)) return false;
+
+        Vec3 location;
+        if (!reader->Read(root + Offset::RelativeLocation, location)) return false;
+        if (!location.IsFinite() || location.IsZero()) return false;
+
+        out.Address = pawn;
+        out.RootComponent = root;
+        out.WorldLocation = location;
+
+        Rotator facing;
+        if (reader->Read(root + Offset::RelativeRotation, facing) &&
+            facing.IsFinite()) {
+            out.Facing = facing;
+        }
+
+        uint64_t capsule = 0;
+        if (reader->Read(pawn + Offset::CapsuleComponent, capsule) &&
+            IsValidPointer(capsule)) {
+            out.CapsuleComponent = capsule;
+
+            float halfHeight = 0.0f;
+            if (reader->Read(capsule + Offset::CapsuleHalfHeight, halfHeight) &&
+                std::isfinite(halfHeight) && halfHeight > 40.0f &&
+                halfHeight < 150.0f) {
+                out.CapsuleHalfHeight = halfHeight;
+            }
+
+            float radius = 0.0f;
+            if (reader->Read(capsule + Offset::CapsuleRadius, radius) &&
+                std::isfinite(radius) && radius > 1.0f && radius < 300.0f) {
+                out.CapsuleRadius = radius;
+            }
+        }
+
+        uint64_t mesh = 0;
+        if (reader->Read(pawn + Offset::Mesh, mesh) && IsValidPointer(mesh)) {
+            out.Mesh = mesh;
+        }
+
+        if (full) ReadDetail(reader, out);
+        return true;
+    }
+
+    bool ReadDetail(Reader *reader, Entity &out) {
+        if (reader == nullptr || out.Address == 0) return false;
+
+        const uint64_t pawn = out.Address;
+
+        uint64_t playerState = 0;
+        if (reader->Read(pawn + Offset::PlayerState, playerState) &&
+            IsValidPointer(playerState)) {
+            out.PlayerState = playerState;
+
+            std::string name;
+            if (Names::ReadFString(reader, playerState + Offset::PS_PlayerName,
+                                   name) &&
+                !name.empty()) {
+                out.Name = std::move(name);
+                out.HasName = true;
+            }
+
+            uint8_t dead = 0;
+            if (reader->Read(playerState + Offset::PS_bDead, dead)) {
+                out.IsDead = dead != 0;
+            }
+
+        }
+
+        // 人机/倒地是 1.201 版本里 Pawn 上的内联字段
+        uint8_t ai = 0;
+        if (reader->Read(pawn + Offset::bIsPlayerAI, ai)) {
+            out.IsAI = ai != 0;
+        }
+
+        uint8_t knocked = 0;
+        if (reader->Read(pawn + Offset::bIsKnockedDown, knocked)) {
+            out.KnockedDown = knocked != 0;
+        }
+
+        const uintptr_t team = Offset::MaybeDeref(reader, pawn + Offset::TeamComp);
+        if (team != 0) {
+            int32_t teamId = -1;
+            if (reader->Read(team + Offset::Team_TeamID, teamId)) {
+                out.TeamId = teamId;
+            }
+            int32_t camp = -1;
+            if (reader->Read(team + Offset::Team_CampId, camp)) {
+                out.Camp = camp;
+            }
+        }
+
+        const uintptr_t healthComp =
+            Offset::MaybeDeref(reader, pawn + Offset::HealthComp);
+        if (healthComp != 0) {
+            const uint64_t healthSet = healthComp + Offset::HealthSet;
+
+            float value = 0.0f;
+            if (reader->Read(healthSet + Offset::Health_Current, value) &&
+                std::isfinite(value)) {
+                out.Health = value;
+            }
+            if (reader->Read(healthSet + Offset::Health_Max, value) &&
+                std::isfinite(value)) {
+                out.MaxHealth = value;
+            }
+            if (reader->Read(healthSet + Offset::Health_HeadAttr, value) &&
+                std::isfinite(value)) {
+                out.HeadAttr = value;
+            }
+            if (reader->Read(healthSet + Offset::Health_BodyAttr, value) &&
+                std::isfinite(value)) {
+                out.BodyAttr = value;
+            }
+        }
+
+        const uintptr_t blackboard =
+            Offset::MaybeDeref(reader, pawn + Offset::Blackboard);
+        if (blackboard != 0) {
+            uint8_t ads = 0;
+            if (reader->Read(blackboard + Offset::BB_bIsInADS, ads)) {
+                out.IsADS = ads != 0;
+            }
+        }
+
+        // 开火状态: pawn+0x1358 -> +0x108
+        const uintptr_t fireComp =
+            Offset::MaybeDeref(reader, pawn + Offset::FireComp);
+        if (fireComp != 0) {
+            uint8_t firing = 0;
+            if (reader->Read(fireComp + Offset::FireComp_bIsFiring, firing)) {
+                out.IsFiring = firing != 0;
+            }
+        }
+
+        // 武器: pawn+0x1048 -> +0x5A8 -> 武器对象 -> +0x838
+        // 0x838 是 64 位武器号, 运行时是 11 位 ID (18010000001 ...)。旧代码按
+        // uint32 读只剩低 32 位 830130817 这种 9 位旧代号, 11 位表永远查不中。
+        std::string className;
+        const uintptr_t weaponValue =
+            Offset::MaybeDeref(reader, pawn + Offset::Blackboard);
+        if (weaponValue != 0) {
+            const uintptr_t weapon =
+                Offset::MaybeDeref(reader, weaponValue + Offset::BB_WeaponPtr);
+            const bool isObject =
+                weapon >= Offset::MinValidPointer &&
+                weapon <= Offset::MaxValidPointer;
+
+            if (weapon >= Offset::MinValidPointer &&
+                weapon <= Offset::MaxValidPointer) {
+                uint64_t rawWeapon = 0;
+                if (reader->Read(weapon + Offset::Weapon_ItemID, rawWeapon)) {
+                    int64_t weaponCode = static_cast<int64_t>(rawWeapon);
+                    // 完整 11 位命中不了时, 按低 32 位的 9 位旧代号再试一次。
+                    if (DFM::WeaponName(weaponCode) == nullptr) {
+                        const int64_t low =
+                            static_cast<int64_t>(static_cast<int32_t>(rawWeapon));
+                        if (low != 0 && DFM::WeaponName(low) != nullptr) {
+                            weaponCode = low;
+                        }
+                    }
+                    out.WeaponId = weaponCode;
+                }
+            }
+
+            const std::string *name =
+                isObject ? UObject::ClassName(reader, weapon) : nullptr;
+            if (name != nullptr && !name->empty()) {
+                className = *name;
+                // BP_Weapon_M4A1_C -> M4A1
+                if (className.size() > 3 &&
+                    className.compare(className.size() - 2, 2, "_C") == 0) {
+                    className.resize(className.size() - 2);
+                }
+                if (className.rfind("BP_", 0) == 0) {
+                    className.erase(0, 3);
+                }
+                for (char &c : className) {
+                    if (c == '_') c = ' ';
+                }
+            }
+        }
+
+        ReadArmors(reader, pawn, out);
+
+        // 手持: 玩家自填的物品表 > DFM 武器表(1248 条) > 武器对象类名 > 武器号
+        if (out.WeaponId != 0 && out.WeaponId > 0 &&
+            out.WeaponId <= 0xFFFFFFFFLL &&
+            ItemDB::FindWeapon(static_cast<uint32_t>(out.WeaponId)) != nullptr) {
+            out.WeaponName =
+                ItemDB::WeaponName(static_cast<uint32_t>(out.WeaponId));
+        }
+        if (out.WeaponName.empty()) {
+            if (const std::string *dfmName = DFM::WeaponName(out.WeaponId)) {
+                out.WeaponName = *dfmName;
+            }
+        }
+        if (out.WeaponName.empty() && !className.empty()) {
+            out.WeaponName = className;
+        }
+        if (out.WeaponName.empty() && out.WeaponId != 0) {
+            char buffer[40];
+            snprintf(buffer, sizeof(buffer), "武器#%lld",
+                     static_cast<long long>(out.WeaponId));
+            out.WeaponName = buffer;
+        }
+        if (out.Name.empty()) {
+            out.Name = "玩家";
+        }
+
+        // 干员名: 只有真人(有 PlayerState、非人机)才值得标定/读取
+        if (out.PlayerState != 0 && !out.IsAI) {
+            ProbeHero(reader, out);
+        }
+
+        return true;
+    }
+}
+
+namespace Game {
+
+    Context Current;
+
+    static std::vector<uint64_t> playerList;
+    static std::vector<uint64_t> actorList;
+
+    static constexpr int MaxPlayers = 256;
+    static constexpr int MaxActors = 8192;
+
+    const std::vector<uint64_t> &Players() { return playerList; }
+
+    const std::vector<uint64_t> &Actors() { return actorList; }
+
+    bool InitDriver() {
+        DriverReady = Memory::DriverReady();
+        if (!DriverReady) {
+            snprintf(StatusText, sizeof(StatusText),
+                     "未检测到 Paradise 驱动, 请先刷入内核驱动");
+        }
+        return DriverReady;
+    }
+
+    bool Attach(const char *package) {
+        if (!InitDriver()) return false;
+
+        if (dr == nullptr) {
+            dr = new Reader();
+            if (dr == nullptr) return false;
+        }
+
+        const char *target = (package != nullptr) ? package : Offset::ProcessName;
+
+        const int pid = dr->Attach(target, Offset::ModuleName);
+        if (pid <= 0) {
+            snprintf(StatusText, sizeof(StatusText),
+                     "驱动正常, 但没找到 <%s> 进程 / libUE4.so", target);
+            return false;
+        }
+
+        const uintptr_t moduleBase = dr->ModuleBase();
+        if (moduleBase < Offset::MinModuleBase) return false;
+
+        libUE4 = static_cast<long int>(moduleBase);
+        Gname = static_cast<long int>(moduleBase + Offset::GNamePool);
+        Current.Module = moduleBase;
+
+        FName::Init(static_cast<uint64_t>(Gname));
+        UObject::ClearClassNameCache();
+        ItemDB::Load();
+
+        Initialized = true;
+        snprintf(StatusText, sizeof(StatusText), "已附加 PID %d, 模块 0x%llx", pid,
+                 static_cast<unsigned long long>(moduleBase));
+        return true;
+    }
+
+    bool IsAttached() {
+        return Initialized && dr != nullptr && dr->IsReady() &&
+               Current.Module > Offset::MinModuleBase;
+    }
+
+    void LogState() {
+        using Clock = std::chrono::steady_clock;
+        static Clock::time_point last{};
+
+        const auto now = Clock::now();
+        if (last != Clock::time_point{} && now - last < std::chrono::seconds(2)) {
+            return;
+        }
+        last = now;
+
+        __android_log_print(
+            ANDROID_LOG_INFO, "DFM_DIAG",
+            "attached=%d world=%llx level=%llx actors=%d pstates=%d ctrl=%llx "
+            "self=%llx camMgr=%llx cam=(%.1f,%.1f,%.1f) rot=(%.1f,%.1f,%.1f) "
+            "fov=%.2f ready=%d players=%zu",
+            IsAttached() ? 1 : 0, static_cast<unsigned long long>(Uworld),
+            static_cast<unsigned long long>(Uleve), Count, PlayerCount,
+            static_cast<unsigned long long>(PlayerController),
+            static_cast<unsigned long long>(MySelf),
+            static_cast<unsigned long long>(CameraManagerPtr), CameraLocation.x,
+            CameraLocation.y, CameraLocation.z, CameraRotation.x,
+            CameraRotation.y, CameraRotation.z, CameraFov,
+            Camera::IsReady() ? 1 : 0, playerList.size());
+    }
+
+    static bool IsNearCamera(const Vec3 &point, const Vec3 &camera) {
+        return point.IsFinite() && !point.IsZero() &&
+               Vec3::Distance(point, camera) < 2000.0f;
+    }
+
+    static void ProbeSelfOffsets(Reader *reader, uint64_t self) {
+        if (reader == nullptr || self == 0) return;
+
+        const Vec3 camera = Current.CameraLocation;
+        if (camera.IsZero()) return;
+
+        // 当前偏移能用就不动
+        uint64_t root = 0;
+        Vec3 location;
+        if (reader->Read(self + Offset::RootComponent, root) &&
+            root >= Offset::MinValidPointer &&
+            root <= Offset::MaxValidPointer &&
+            reader->Read(root + Offset::RelativeLocation, location) &&
+            IsNearCamera(location, camera)) {
+            return;
+        }
+
+        static const uintptr_t rootCandidates[] = {
+            0x180, 0x188, 0x158, 0x1A0, 0x130, 0x1B8,
+            0x1C0, 0x170, 0x148, 0x128, 0x1D0, 0x138,
+        };
+        static const uintptr_t locCandidates[] = {
+            0x220, 0x168, 0x158, 0x1B0, 0x1A0, 0x170,
+            0x1B8, 0x1C8, 0x150, 0x140, 0x1D0, 0x130,
+        };
+
+        uintptr_t bestRoot = 0;
+        uintptr_t bestLoc = 0;
+        float bestDistance = 2000.0f;
+
+        for (uintptr_t rootOffset : rootCandidates) {
+            uint64_t candidateRoot = 0;
+            if (!reader->Read(self + rootOffset, candidateRoot)) continue;
+            if (candidateRoot < Offset::MinValidPointer ||
+                candidateRoot > Offset::MaxValidPointer) {
+                continue;
+            }
+
+            for (uintptr_t locOffset : locCandidates) {
+                Vec3 candidate;
+                if (!reader->Read(candidateRoot + locOffset, candidate)) continue;
+                if (!candidate.IsFinite() || candidate.IsZero()) continue;
+
+                const float distance =
+                    Vec3::Distance(candidate, camera);
+                if (distance < bestDistance) {
+                    bestDistance = distance;
+                    bestRoot = rootOffset;
+                    bestLoc = locOffset;
+                }
+            }
+        }
+
+        if (bestRoot != 0 &&
+            (bestRoot != Offset::RootComponent ||
+             bestLoc != Offset::RelativeLocation)) {
+            __android_log_print(
+                ANDROID_LOG_INFO, "DFM_DIAG",
+                "auto offset: root=0x%lx loc=0x%lx nearest=%.0fcm",
+                static_cast<unsigned long>(bestRoot),
+                static_cast<unsigned long>(bestLoc), bestDistance);
+            Offset::RootComponent = bestRoot;
+            Offset::RelativeLocation = bestLoc;
+        }
+    }
+
+    void Update() {
+        if (!IsAttached()) return;
+
+        Reader *reader = dr;
+
+        uint64_t world = 0;
+        if (!reader->Read(Current.Module + Offset::GWorld, world) || world == 0) {
+            Initialized = false;
+            snprintf(StatusText, sizeof(StatusText), "世界指针丢失, 等待重新附加");
+            return;
+        }
+        Uworld = static_cast<long int>(world);
+        Current.World = world;
+
+        uint64_t level = 0;
+        if (!reader->Read(world + Offset::WorldPersistentLevel, level) ||
+            level == 0) {
+            return;
+        }
+        Uleve = static_cast<long int>(level);
+        Current.Level = level;
+
+        uint64_t actors = 0;
+        int actorCount = 0;
+        reader->Read(level + Offset::LevelActors, actors);
+        reader->Read(level + Offset::LevelActorsCount, actorCount);
+
+        if (actors >= Offset::MinValidPointer &&
+            actors <= Offset::MaxValidPointer && actorCount > 0) {
+            Arrayaddr = static_cast<long int>(actors);
+            Count = actorCount;
+
+            const int count = std::min(actorCount, MaxActors);
+            actorList.resize(static_cast<size_t>(count));
+            if (reader->ReadArray(actors, actorList.data(),
+                                  static_cast<size_t>(count)) !=
+                static_cast<size_t>(count)) {
+                actorList.clear();
+                Count = 0;
+            }
+        } else {
+            actorList.clear();
+            Arrayaddr = 0;
+            Count = 0;
+        }
+
+        uint64_t gameState = 0;
+        if (reader->Read(world + Offset::WorldGameState, gameState) &&
+            gameState != 0) {
+            GameStatePtr = static_cast<long int>(gameState);
+            Current.GameState = gameState;
+
+            uint64_t array = 0;
+            int32_t count = 0;
+            reader->Read(gameState + Offset::GameStatePlayerArray, array);
+            reader->Read(gameState + Offset::GameStatePlayerArrayCount, count);
+
+            playerList.clear();
+            PlayerCount = 0;
+
+            if (array >= Offset::MinValidPointer &&
+                array <= Offset::MaxValidPointer && count > 0) {
+                const int limit = std::min(static_cast<int>(count), MaxPlayers);
+                std::vector<uint64_t> states(static_cast<size_t>(limit), 0);
+                if (reader->ReadArray(array, states.data(),
+                                      static_cast<size_t>(limit)) ==
+                    static_cast<size_t>(limit)) {
+                    PlayerArrayPtr = static_cast<long int>(array);
+                    PlayerCount = limit;
+
+                    for (uint64_t state : states) {
+                        if (state < Offset::MinValidPointer ||
+                            state > Offset::MaxValidPointer) {
+                            continue;
+                        }
+                        uint64_t pawn = 0;
+                        if (!reader->Read(state + Offset::PlayerStatePawn, pawn)) {
+                            continue;
+                        }
+                        if (pawn >= Offset::MinValidPointer &&
+                            pawn <= Offset::MaxValidPointer) {
+                            playerList.push_back(pawn);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 兜底: GameState/PlayerArray 链失效时, 从 Actor 列表筛角色。
+        if (playerList.empty() && !actorList.empty()) {
+            using Clock = std::chrono::steady_clock;
+            static auto lastScan = Clock::time_point{};
+
+            const auto now = Clock::now();
+            if (lastScan == Clock::time_point{} ||
+                now - lastScan > std::chrono::seconds(3)) {
+                lastScan = now;
+
+                for (uint64_t actor : actorList) {
+                    if (actor < Offset::MinValidPointer ||
+                        actor > Offset::MaxValidPointer) {
+                        continue;
+                    }
+
+                    // 角色特征: 根组件 + Mesh + HealthComp 同时有效。
+                    // 不要求 PlayerState, 训练场假人/部分人机也能进列表。
+                    uint64_t root = 0;
+                    if (!reader->Read(actor + Offset::RootComponent, root) ||
+                        root < Offset::MinValidPointer ||
+                        root > Offset::MaxValidPointer) {
+                        continue;
+                    }
+
+                    uint64_t mesh = 0;
+                    if (!reader->Read(actor + Offset::Mesh, mesh) ||
+                        mesh < Offset::MinValidPointer ||
+                        mesh > Offset::MaxValidPointer) {
+                        continue;
+                    }
+
+                    uint64_t healthComp = 0;
+                    if (!reader->Read(actor + Offset::HealthComp, healthComp)) {
+                        continue;
+                    }
+                    if (healthComp < Offset::MinValidPointer ||
+                        healthComp > Offset::MaxValidPointer) {
+                        continue;
+                    }
+
+                    playerList.push_back(actor);
+                    if (playerList.size() >= MaxPlayers) break;
+                }
+            }
+        }
+
+        static constexpr uintptr_t ControllerChain[] = {
+            Offset::WorldOwningGameInstance,
+            Offset::GameInstanceLocalPlayers,
+            0x0,
+            Offset::LocalPlayerController,
+        };
+
+        const uintptr_t controller =
+            Offset::ReadChain(reader, world, ControllerChain);
+        if (controller == 0) return;
+
+        PlayerController = static_cast<long int>(controller);
+        Current.PlayerController = controller;
+
+        uint64_t self = 0;
+        if (reader->Read(controller + Offset::PC_AcknowledgedPawn, self) &&
+            self != 0) {
+            MySelf = static_cast<long int>(self);
+            Current.Self = self;
+        }
+
+        uint64_t cameraManager = 0;
+        if (!reader->Read(controller + Offset::PC_CameraManager, cameraManager) ||
+            cameraManager == 0) {
+            return;
+        }
+
+        CameraManagerPtr = static_cast<long int>(cameraManager);
+        Current.CameraManager = cameraManager;
+
+        // 数据给的三个字段不是连续布局(Location 占 0x10, Rotation 0x10, FOV 0x1C),
+        // 必须按各自的偏移单独读, 不能打包成一个结构体。
+        Vec3 cameraLocation;
+        if (!reader->Read(cameraManager + Offset::CameraLocation, cameraLocation) ||
+            !cameraLocation.IsFinite() || cameraLocation.IsZero()) {
+            reader->Read(cameraManager + Offset::CameraLocationOld, cameraLocation);
+        }
+        if (cameraLocation.IsFinite() && !cameraLocation.IsZero()) {
+            CameraLocation = cameraLocation;
+            Current.CameraLocation = cameraLocation;
+        }
+
+        Rotator cameraRotation;
+        if (!reader->Read(cameraManager + Offset::CameraRotation, cameraRotation) ||
+            !cameraRotation.IsFinite()) {
+            reader->Read(cameraManager + Offset::CameraRotationOld, cameraRotation);
+        }
+        if (cameraRotation.IsFinite()) {
+            CameraRotation = Vec3(cameraRotation.Pitch, cameraRotation.Yaw,
+                                  cameraRotation.Roll);
+            Current.CameraRotation = cameraRotation;
+        }
+
+        float cameraFov = 0.0f;
+        if (reader->Read(cameraManager + Offset::CameraFov, cameraFov) &&
+            std::isfinite(cameraFov) && cameraFov > 1.0f &&
+            cameraFov < 179.0f) {
+            CameraFov = cameraFov;
+            Current.Fov = cameraFov;
+        } else if (reader->Read(cameraManager + Offset::CameraFovOld, cameraFov) &&
+                   std::isfinite(cameraFov) && cameraFov > 1.0f &&
+                   cameraFov < 179.0f) {
+            CameraFov = cameraFov;
+            Current.Fov = cameraFov;
+        }
+
+        // 根组件/坐标偏移自检: 当前组合读不到近身坐标时, 扫候选偏移
+        static std::chrono::steady_clock::time_point lastProbe{};
+        const auto now = std::chrono::steady_clock::now();
+        if (self != 0 && !Current.CameraLocation.IsZero() &&
+            (lastProbe == std::chrono::steady_clock::time_point{} ||
+             now - lastProbe > std::chrono::seconds(5))) {
+            lastProbe = now;
+            ProbeSelfOffsets(reader, self);
+        }
+    }
+}
+
+namespace ConfigManager {
+
+    Config Current;
+
+    static constexpr uint8_t Key[] = {
+        0x8B, 0x8F, 0xD3, 0xDF, 0x7B, 0xF7, 0x0D, 0x9F
+    };
+    static constexpr size_t KeyLength = sizeof(Key);
+
+    static constexpr const char *ConfigPath = "/data/dfm_config";
+
+    static void Obfuscate(uint8_t *data, size_t length) {
+        for (size_t i = 0; i < length; ++i) {
+            data[i] ^= Key[i % KeyLength];
+        }
+    }
+
+    bool Load() {
+        const int fd = open(ConfigPath, O_RDONLY);
+        if (fd < 0) return false;
+
+        Config loaded;
+        const ssize_t n = read(fd, &loaded, sizeof(loaded));
+        close(fd);
+
+        if (n != static_cast<ssize_t>(sizeof(loaded))) return false;
+
+        Obfuscate(reinterpret_cast<uint8_t *>(&loaded), sizeof(loaded));
+
+        if (loaded.Magic != ConfigMagic) return false;
+        if (loaded.Version != ConfigVersion) return false;
+        if (loaded.StructSize != sizeof(Config)) return false;
+
+        Current = loaded;
+
+        // 忽略死亡 / 忽略队友 固定开启, 不提供开关
+        Current.IgnoreDead = true;
+        Current.IgnoreTeam = true;
+        return true;
+    }
+
+    bool Save() {
+        Config out = Current;
+        out.Magic = ConfigMagic;
+        out.Version = ConfigVersion;
+        out.StructSize = sizeof(Config);
+
+        Obfuscate(reinterpret_cast<uint8_t *>(&out), sizeof(out));
+
+        const int fd = open(ConfigPath, O_WRONLY | O_CREAT | O_TRUNC, 0660);
+        if (fd < 0) return false;
+
+        const ssize_t n = write(fd, &out, sizeof(out));
+        close(fd);
+        return n == static_cast<ssize_t>(sizeof(out));
+    }
+}
+
+namespace Platform {
+
+    static double g_refreshPeriod = 0.0;
+
+    static bool LoadFont(float size) {
+        ImGuiIO &io = ImGui::GetIO();
+
+        ImFontConfig fontConfig;
+        fontConfig.FontDataOwnedByAtlas = false;
+        fontConfig.SizePixels = size;
+        fontConfig.OversampleH = 2;
+        fontConfig.OversampleV = 1;
+
+        zh_font = io.Fonts->AddFontFromMemoryTTF(
+            const_cast<unsigned char *>(g_heiti_ttf_data),
+            static_cast<int>(EmbeddedAssets::HeitiSize()), size, &fontConfig,
+            io.Fonts->GetGlyphRangesChineseFull());
+
+        if (zh_font == nullptr) return false;
+
+        io.FontDefault = zh_font;
+        return true;
+    }
+
+    void InitRenderEnv() {
+        ImGui::StyleColorsLight();
+        LoadFont(25.0f);
+        ImGui::GetStyle().ScaleAllSizes(3.0f);
+    }
+
+    void RefreshDisplay() {
+        static std::chrono::steady_clock::time_point last{};
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last < std::chrono::milliseconds(250)) return;
+
+        const auto info = android::ANativeWindowCreator::GetDisplayInfo();
+        if (info.width > 0 && info.height > 0) {
+            displayInfo = info;
+        }
+
+        android::ANativeWindowCreator::SetMirrorEnabled(
+            !ConfigManager::Current.HideFromCapture);
+        android::ANativeWindowCreator::ProcessMirrorDisplay();
+
+        last = now;
+    }
+
+    static double RefreshPeriod() {
+        using Clock = std::chrono::steady_clock;
+
+        static Clock::time_point last{};
+        static int samples = 0;
+
+        const auto now = Clock::now();
+        if (last != Clock::time_point{}) {
+            const double dt = std::chrono::duration<double>(now - last).count();
+            if (dt > 0.002 && dt < 0.1) {
+                if (g_refreshPeriod <= 0.0 || dt < g_refreshPeriod) {
+                    g_refreshPeriod = dt;
+                }
+            }
+        }
+        last = now;
+
+        if (++samples >= 600) {
+            samples = 0;
+            g_refreshPeriod = 0.0;
+        }
+
+        return g_refreshPeriod > 0.0 ? g_refreshPeriod : (1.0 / 60.0);
+    }
+
+    float DisplayRefreshRate() {
+        return g_refreshPeriod > 0.0 ? static_cast<float>(1.0 / g_refreshPeriod)
+                                     : 0.0f;
+    }
+
+    void LimitFrameRate() {
+        using Clock = std::chrono::steady_clock;
+
+        const double refreshPeriod = RefreshPeriod();
+        const int targetFps = std::clamp(ConfigManager::Current.GuiFps, 30, 240);
+
+        const double want = 1.0 / static_cast<double>(targetFps);
+        const int step =
+            std::max(1, static_cast<int>(std::lround(want / refreshPeriod)));
+
+        const auto period = std::chrono::duration_cast<Clock::duration>(
+            std::chrono::duration<double>(static_cast<double>(step) *
+                                          refreshPeriod));
+
+        static Clock::time_point anchor{};
+
+        const auto now = Clock::now();
+        if (anchor == Clock::time_point{}) anchor = now;
+
+        const auto earliest = anchor + period;
+        if (now < earliest) {
+            std::this_thread::sleep_until(earliest);
+        }
+
+        anchor = Clock::now();
+    }
+
+    void SyncRotation() {
+        static int32_t last = -1;
+        if (last == displayInfo.orientation) return;
+
+        last = displayInfo.orientation;
+        Touch::setOrientation(displayInfo.orientation);
+        // 方向变了，触摸轴与屏幕像素的对应关系也变了，勾选框/开关会整体偏移。
+        // 尺寸以当前窗口为准（旋转时 displayInfo 可能滞后一帧）。
+        if (native_window_screen_x > 0 && native_window_screen_y > 0) {
+            Touch::UpdateDisplaySize(
+                {static_cast<float>(native_window_screen_x),
+                 static_cast<float>(native_window_screen_y)});
+        }
+    }
+
+    void RecreateOverlay() {
+        if (g_window != nullptr) {
+            LastWindow.PosX = g_window->Pos.x;
+            LastWindow.PosY = g_window->Pos.y;
+            LastWindow.Width = g_window->Size.x;
+            LastWindow.Height = g_window->Size.y;
+        }
+
+        const bool sizeChanged =
+            displayInfo.width > 0 && displayInfo.height > 0 &&
+            (native_window_screen_x != displayInfo.width ||
+             native_window_screen_y != displayInfo.height);
+
+        if (sizeChanged) {
+            native_window_screen_x = displayInfo.width;
+            native_window_screen_y = displayInfo.height;
+            abs_ScreenX = displayInfo.width;
+            abs_ScreenY = displayInfo.height;
+        }
+
+        // 旋转 / 窗口被回收时的正确姿势：
+        //   旧窗口销毁 → 建新窗口 → 把渲染链「重绑」到新窗口。
+        // 原来先 graphics->Shutdown() 再 Init_Render，会把 ImGui 上下文、字体
+        // 图集、纹理描述符、Vulkan 设备全部拆掉再重建；中间任何一步失败
+        // （surface 尚未就绪、交换链拿不到图、描述符池未及重建）就是直接宕进程。
+        // 现在设备与 ImGui 上下文全程保留，只换 surface 与交换链。
+        ANativeWindow *newWindow = android::ANativeWindowCreator::Create(
+            "test_sysGui", native_window_screen_x, native_window_screen_y,
+            ConfigManager::Current.HideFromCapture);
+
+        if (newWindow == nullptr) {
+            // 建窗失败：不让进程死，下帧再试。
+            __android_log_print(ANDROID_LOG_WARN, "DFM_PLATFORM",
+                                "recreate overlay: create window failed, retry later");
+            return;
+        }
+
+        if (window != nullptr) {
+            android::ANativeWindowCreator::Destroy(window);
+            window = nullptr;
+        }
+        window = newWindow;
+
+        bool rebound = false;
+        if (graphics) {
+            rebound = graphics->RebindWindow(window,
+                                             static_cast<float>(native_window_screen_x),
+                                             static_cast<float>(native_window_screen_y));
+        }
+
+        if (!rebound) {
+            // 真走到这一步说明设备级资源也废了（设备丢失/OOM），只能整条重建。
+            // 这条兜底路径同样不允许退出进程：失败就把渲染层置空，主循环降级成
+            // 「只跑逻辑不出画」，等下次重试。
+            __android_log_print(ANDROID_LOG_WARN, "DFM_PLATFORM",
+                                "rebind failed, rebuilding whole graphics chain");
+            if (graphics) graphics->Shutdown();
+            graphics = GraphicsManager::getGraphicsInterface();
+            if (graphics) {
+                rebound = graphics->Init_Render(window, native_window_screen_x,
+                                                native_window_screen_y);
+            }
+            if (rebound) {
+                InitRenderEnv();
+                GlassMenu::OnRenderContextChanged();
+            }
+        }
+
+        g_window = nullptr;
+        NeedRestoreWindow = true;
+        NeedRecreateOverlay = false;
+
+        Touch::UpdateDisplaySize({static_cast<float>(native_window_screen_x),
+                                  static_cast<float>(native_window_screen_y)});
+    }
+
+    void UpdateScreenCenter() {
+        px = static_cast<float>(abs_ScreenX) * 0.5f;
+        py = static_cast<float>(abs_ScreenY) * 0.5f;
+    }
+
+    void BeginFrame() {
+        RefreshDisplay();
+
+        // 旋转过程中 dumpsys / SurfaceFlinger 会来回抖几帧（先报 0，再报旧尺寸，
+        // 最后才是新尺寸）。直接按变化就重建会产生连环重建，每轮都要销毁交换链，
+        // 而 Vulkan 交换链一次没接住就崩。这里要求新尺寸连续保持若干帧才动手。
+        static int pendingW = 0, pendingH = 0, stableFrames = 0;
+        static uint64_t lastRecreateMs = 0;
+
+        const int wantW = displayInfo.width;
+        const int wantH = displayInfo.height;
+        const bool validDisplay = wantW > 0 && wantH > 0;
+
+        if (validDisplay && (wantW != native_window_screen_x ||
+                             wantH != native_window_screen_y)) {
+            if (wantW == pendingW && wantH == pendingH) {
+                ++stableFrames;
+            } else {
+                pendingW = wantW;
+                pendingH = wantH;
+                stableFrames = 1;
+            }
+        } else {
+            stableFrames = 0;
+            pendingW = pendingH = 0;
+        }
+
+        // 约 3 帧（按 60Hz 算 50ms）确认尺寸稳定；两次重建之间至少隔 400ms。
+        bool sizeChanged = validDisplay && stableFrames >= 3 &&
+                           (wantW != native_window_screen_x ||
+                            wantH != native_window_screen_y);
+
+        if (sizeChanged) {
+            const uint64_t nowMs = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count());
+            if (lastRecreateMs != 0 && nowMs - lastRecreateMs < 400) {
+                sizeChanged = false;
+            } else {
+                lastRecreateMs = nowMs;
+                stableFrames = 0;
+            }
+        }
+
+        if (NeedRecreateOverlay || sizeChanged) {
+            RecreateOverlay();
+            NeedRecreateOverlay = false;
+        }
+
+        SyncRotation();
+        UpdateScreenCenter();
+    }
+}

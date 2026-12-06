@@ -1,0 +1,277 @@
+#include "globals.h"
+#include "memory.h"
+#include "platform.h"
+#include "game.h"
+#include "camera.h"
+#include "esp.h"
+#include "ui.h"
+#include "config.h"
+#include "glass_menu.h"
+#include "volume_keys.h"
+
+#include "GraphicsManager.h"
+#include "TouchHelperA.h"
+
+#include <android/log.h>
+
+#include <chrono>
+#include <cstdio>
+#include <unistd.h>
+
+Reader *dr = nullptr;
+
+static void HandleVolumeKey(bool up) { GlassMenu::SetVisible(up); }
+
+std::unique_ptr<AndroidImgui> graphics = nullptr;
+ANativeWindow *window = nullptr;
+android::ANativeWindowCreator::DisplayInfo displayInfo;
+ImGuiWindow *g_window = nullptr;
+ImFont *zh_font = nullptr;
+
+int abs_ScreenX = 0;
+int abs_ScreenY = 0;
+int native_window_screen_x = 0;
+int native_window_screen_y = 0;
+float px = 0.0f;
+float py = 0.0f;
+
+long int libUE4 = 0;
+long int Uworld = 0;
+long int Uleve = 0;
+long int Arrayaddr = 0;
+long int MySelf = 0;
+long int Gname = 0;
+long int PlayerController = 0;
+long int CameraManagerPtr = 0;
+long int GameStatePtr = 0;
+long int PlayerArrayPtr = 0;
+int Count = 0;
+int PlayerCount = 0;
+
+Vec3 CameraLocation;
+Vec3 CameraRotation;
+float CameraFov = 0.0f;
+
+bool Initialized = false;
+bool DriverReady = false;
+bool NeedRecreateOverlay = false;
+bool NeedRestoreWindow = false;
+int VisiblePlayers = 0;
+int VisibleLoots = 0;
+float FrameRate = 120.0f;
+WindowRect LastWindow;
+AimedBone AimedBonePoint;
+
+char StatusText[256] = "未初始化";
+
+ImColor BoxColor = ImColor(255, 60, 60, 255);
+ImColor SnaplineColor = ImColor(255, 60, 60, 200);
+ImColor BoneColor = ImColor(255, 255, 255, 255);
+ImColor OccludedBoxColor = ImColor(0, 255, 0, 255);
+ImColor OccludedLineColor = ImColor(0, 255, 0, 255);
+ImColor LootColor = ImColor(80, 220, 255, 255);
+ImColor EnemyColor = IM_COL32(255, 70, 70, 255);
+ImColor TeamColor = IM_COL32(70, 255, 120, 255);
+
+// 未刷驱动时的可视提示: 建一个黑色悬浮窗, 显示 3 秒后退出。
+// 任何一步失败都直接回退到仅 printf/logcat, 不影响退出流程。
+static void ShowDriverMissingScreen(const char *line1, const char *line2) {
+    auto gfx = GraphicsManager::getGraphicsInterface();
+    if (!gfx) return;
+
+    Platform::RefreshDisplay();
+
+    const int width = displayInfo.width;
+    const int height = displayInfo.height;
+    if (width <= 0 || height <= 0) return;
+
+    ANativeWindow *promptWindow = android::ANativeWindowCreator::Create(
+        "dfm_driver_missing", width, height, false);
+    if (promptWindow == nullptr) return;
+
+    gfx->Init_Render(promptWindow, static_cast<float>(width),
+                     static_cast<float>(height));
+    Platform::InitRenderEnv();
+
+    const auto start = std::chrono::steady_clock::now();
+    while (std::chrono::steady_clock::now() - start <
+           std::chrono::seconds(3)) {
+        gfx->NewFrame(true);
+
+        ImDrawList *canvas = ImGui::GetForegroundDrawList();
+        canvas->AddRectFilled(ImVec2(0.0f, 0.0f),
+                              ImVec2(static_cast<float>(width),
+                                     static_cast<float>(height)),
+                              IM_COL32(0, 0, 0, 235));
+
+        canvas->AddText(ImGui::GetFont(), 52.0f,
+                        ImVec2(static_cast<float>(width) * 0.06f,
+                               static_cast<float>(height) * 0.42f),
+                        IM_COL32(255, 80, 80, 255), line1);
+
+        canvas->AddText(ImGui::GetFont(), 36.0f,
+                        ImVec2(static_cast<float>(width) * 0.06f,
+                               static_cast<float>(height) * 0.53f),
+                        IM_COL32(235, 235, 235, 255), line2);
+
+        gfx->EndFrame();
+        usleep(16000);
+    }
+
+    gfx->Shutdown();
+    android::ANativeWindowCreator::Destroy(promptWindow);
+}
+
+static uint64_t NowMs() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch())
+        .count();
+}
+
+int main(int argc, char *argv[]) {
+    (void) argc;
+    (void) argv;
+
+    printf("=== 三角洲行动 内核模块 ===\n");
+
+    // 驱动检测: 没刷入直接提示退出
+    if (!Game::InitDriver()) {
+        const char *message = "未检测到 Paradise 内核驱动, 请先刷入驱动再启动";
+        printf("[错误] %s\n", message);
+        fflush(stdout);
+        __android_log_print(ANDROID_LOG_ERROR, "DFM_KERNEL", "%s", message);
+
+        FILE *log = fopen("/data/dfm_kernel.log", "a");
+        if (log != nullptr) {
+            fprintf(log, "[launch] %s\n", message);
+            fclose(log);
+        }
+
+        ShowDriverMissingScreen("未检测到 Paradise 内核驱动",
+                                "请先刷入驱动, 程序即将退出");
+
+        sleep(2);
+        return 1;
+    }
+    printf("[OK] Paradise 内核驱动已连接\n");
+
+    ConfigManager::Load();
+
+    if (Game::Attach()) {
+        printf("[OK] 已附加游戏, PID %d, 模块 0x%llx\n", dr->Pid(),
+               static_cast<unsigned long long>(libUE4));
+    } else {
+        printf("[提示] 驱动正常, 但游戏未运行或尚未进入对局\n");
+    }
+
+    ::graphics = GraphicsManager::getGraphicsInterface();
+    if (!::graphics) {
+        printf("renderer creation failed\n");
+        return 1;
+    }
+
+    Platform::RefreshDisplay();
+
+    ::native_window_screen_x = ::displayInfo.width;
+    ::native_window_screen_y = ::displayInfo.height;
+    ::abs_ScreenX = ::displayInfo.width;
+    ::abs_ScreenY = ::displayInfo.height;
+
+    ::window = android::ANativeWindowCreator::Create(
+        "test", native_window_screen_x, native_window_screen_y,
+        ConfigManager::Current.HideFromCapture);
+
+    ::graphics->Init_Render(::window, native_window_screen_x,
+                            native_window_screen_y);
+
+    Touch::Init({static_cast<float>(::abs_ScreenX),
+                 static_cast<float>(::abs_ScreenY)},
+                true);
+    Touch::setOrientation(displayInfo.orientation);
+
+    Platform::InitRenderEnv();
+
+    // 液态玻璃菜单：中文字体与 ImGui 上下文就绪后再挂画布后端
+    GlassMenu::Init();
+
+    // 音量加打开菜单，音量减收起菜单（overlay 收不到系统按键，直接读 /dev/input）
+    VolumeKeys::Init();
+
+    uint64_t lastAttachAttempt = 0;
+    uint64_t lastAliveCheck = 0;
+    uint64_t lastLootScan = 0;
+
+    bool running = true;
+    while (running) {
+        Platform::BeginFrame();
+
+        Touch::UpdateImGuiInput();
+        VolumeKeys::Poll(&HandleVolumeKey);
+        graphics->NewFrame(true);
+
+        UI::Layout_tick_UI(&running);
+
+        const uint64_t now = NowMs();
+
+        // 未附加时每 2 秒自动重试
+        if (!Game::IsAttached() && now - lastAttachAttempt > 2000) {
+            lastAttachAttempt = now;
+            Game::Attach();
+        }
+
+        // 已附加时每 5 秒确认驱动与进程还在
+        if (Game::IsAttached() && now - lastAliveCheck > 5000) {
+            lastAliveCheck = now;
+
+            DriverReady = Memory::DriverReady();
+
+            int alive = 0;
+            if (!Memory::Driver()->is_process_alive(dr->Pid(), &alive) ||
+                alive != 1) {
+                Initialized = false;
+                snprintf(StatusText, sizeof(StatusText), "游戏进程已退出");
+            }
+        }
+
+        Game::Update();
+        Game::LogState();
+
+        if (Game::IsAttached() && !CameraLocation.IsZero()) {
+            // FOV 读不到/读残时退回 90, 保证 ESP 至少能出图
+            float fov = CameraFov;
+            if (!(fov > 1.0f && fov < 179.0f)) fov = 90.0f;
+
+            Camera::Setup({CameraLocation,
+                           Rotator{CameraRotation.x, CameraRotation.y,
+                                   CameraRotation.z},
+                           fov},
+                          static_cast<float>(abs_ScreenX),
+                          static_cast<float>(abs_ScreenY));
+        } else {
+            Camera::Setup({}, 0.0f, 0.0f);
+        }
+
+        // 物资扫描节流
+        if (now - lastLootScan > 800) {
+            lastLootScan = now;
+            ESP::ScanLoot();
+        }
+
+        ImDrawList *canvas = ImGui::GetForegroundDrawList();
+        if (Game::IsAttached() && Camera::IsReady()) {
+            ESP::DrawPlayers(canvas);
+            ESP::DrawLoot(canvas);
+        }
+
+        graphics->EndFrame();
+
+        Platform::LimitFrameRate();
+    }
+
+    VolumeKeys::Close();
+    Touch::Close();
+    graphics->Shutdown();
+    android::ANativeWindowCreator::Destroy(::window);
+
+    return 0;
+}
