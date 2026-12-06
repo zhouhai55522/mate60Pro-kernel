@@ -20,9 +20,7 @@ jobs:
           sudo apt-get install -y bc bison flex libssl-dev libelf-dev build-essential python3 git curl gcc-aarch64-linux-gnu
       - name: Get Android Clang r416183b1
         run: |
-          mkdir -p $HOME/clang && cd $HOME/clang
-          curl -fL -o clang.tar.gz "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r416183b1.tar.gz"
-          tar xzf clang.tar.gz
+          git clone --depth 1 https://github.com/ArrowOS-Devices/android_prebuilts_clang_host_linux-x86_clang-r416183b1 $HOME/clang
           $HOME/clang/bin/clang --version | head -3
           head -1 $HOME/clang/AndroidVersion.txt || true
       - name: Clone kernel source
