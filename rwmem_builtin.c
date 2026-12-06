@@ -3,6 +3,10 @@
  * Built-in memory R/W driver for Huawei 5.10.274.
  * Physical read/write: manual page-table walk + vmap Device-nGnRnE
  * (bypasses L1/L2/SLC cache -> not detectable by user-space Flush+Reload).
+ *
+ * Interfaces:
+ *   1) legacy /dev/rwmem ioctl  (kept for verification)
+ *   2) prctl custom commands    (no device node, no fd)
  */
 #include <linux/module.h>
 #include <linux/fs.h>
@@ -31,6 +35,18 @@ struct rw_req {
 
 #define RW_READ  _IOWR(RW_MAGIC, 1, struct rw_req)
 #define RW_WRITE _IOWR(RW_MAGIC, 2, struct rw_req)
+
+/* prctl custom command interface (52pojie KPM convention) */
+struct rwmem_prctl_op {
+	pid_t pid;
+	unsigned long addr;
+	void __user *buf;
+	size_t size;
+};
+
+#define PRCTL_MEM_READ   0x4D454D01
+#define PRCTL_MEM_WRITE  0x4D454D02
+#define PRCTL_GET_PID    0x4D454D03
 
 static phys_addr_t rw_translate(struct mm_struct *mm, unsigned long va)
 {
@@ -190,6 +206,54 @@ static int rw_write_mem(pid_t pid, unsigned long addr, const void *kbuf, size_t 
 	return ret ? ret : (int)done;
 }
 
+/*
+ * prctl(PRCTL_MEM_READ/WRITE, &op) handler.
+ * Returns -ENOSYS when the command is not ours so the caller keeps
+ * walking the original prctl path.
+ */
+long rwmem_prctl_dispatch(int option, unsigned long arg2)
+{
+	struct rwmem_prctl_op op;
+	void *kbuf;
+	long ret;
+
+	if (option == PRCTL_GET_PID)
+		return (long)current->pid;
+
+	if (option != PRCTL_MEM_READ && option != PRCTL_MEM_WRITE)
+		return -ENOSYS;
+
+	if (copy_from_user(&op, (void __user *)arg2, sizeof(op)))
+		return -EFAULT;
+	if (!op.size || op.size > 1024 * 1024)
+		return -EINVAL;
+	if (!access_ok(op.buf, op.size))
+		return -EFAULT;
+
+	kbuf = kmalloc(op.size, GFP_KERNEL);
+	if (!kbuf)
+		return -ENOMEM;
+
+	if (option == PRCTL_MEM_WRITE) {
+		if (copy_from_user(kbuf, op.buf, op.size)) {
+			kfree(kbuf);
+			return -EFAULT;
+		}
+		ret = rw_write_mem(op.pid, op.addr, kbuf, op.size);
+	} else {
+		ret = rw_read_mem(op.pid, op.addr, kbuf, op.size);
+		if (ret > 0 &&
+		    copy_to_user(op.buf, kbuf, ret))
+			ret = -EFAULT;
+	}
+
+	kfree(kbuf);
+	return ret;
+}
+EXPORT_SYMBOL(rwmem_prctl_dispatch);
+
+/* ---------------- legacy /dev/rwmem ioctl (verification only) ------------ */
+
 static long rw_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct rw_req req;
@@ -240,7 +304,7 @@ static int __init rw_init(void)
 	int ret = misc_register(&rw_misc);
 	if (ret)
 		return ret;
-	pr_info("rwmem: Device-nGnRnE physical R/W driver loaded /dev/%s\n", DEV_NAME);
+	pr_info("rwmem: Device-nGnRnE physical R/W driver loaded /dev/%s (prctl)\n", DEV_NAME);
 	return 0;
 }
 

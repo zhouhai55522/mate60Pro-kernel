@@ -26,7 +26,9 @@ jobs:
           ls -l "$GITHUB_WORKSPACE/rwmem_builtin.c" "$GITHUB_WORKSPACE/inject_rwmem.py"
           cp "$GITHUB_WORKSPACE/rwmem_builtin.c" drivers/misc/rwmem_builtin.c
           python3 "$GITHUB_WORKSPACE/inject_rwmem.py"
+          python3 "$GITHUB_WORKSPACE/inject_prctl.py"
           grep -n RWMEM_BUILTIN drivers/misc/Kconfig drivers/misc/Makefile
+          grep -n rwmem_prctl_dispatch kernel/sys.c | head -3
       - name: Configure and build
         run: |
           cd allen
