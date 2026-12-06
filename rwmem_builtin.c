@@ -425,8 +425,10 @@ static int rw_build_stub(u32 *code, unsigned long save_area,
 		code[i++] = 0xA9000000u | (imm7 << 15) |
 			    ((u32)regs[k+1] << 10) | (19u << 5) | regs[k];
 	}
-	/* 保存 x29 -> [x19, #168] */
+	/* 保存 x29 -> [x19, #168]; 原 x19 先挪到 x20 再存 [x19, #176] */
+	code[i++] = 0xAA1303F4u; /* mov x20, x19 */
 	code[i++] = 0xF9000000u | ((168u / 8u) << 10) | (19u << 5) | 29u;
+	code[i++] = 0xF9000000u | ((176u / 8u) << 10) | (19u << 5) | 20u;
 
 	/* x0 = path */
 	code[i++] = 0xD2800000u | 0u | (((path >> 0) & 0xFFFFu) << 5);
@@ -451,6 +453,9 @@ static int rw_build_stub(u32 *code, unsigned long save_area,
 	}
 	/* 恢复 x29 */
 	code[i++] = 0xF9400000u | ((168u / 8u) << 10) | (19u << 5) | 29u;
+	/* 恢复 x19 (从 [x19,#176] 读原值到 x20, 再 mov x19,x20) */
+	code[i++] = 0xF9400000u | ((176u / 8u) << 10) | (19u << 5) | 20u;
+	code[i++] = 0xAA1403F3u; /* mov x19, x20 */
 	/* br x30 (不验证 PAC) */
 	code[i++] = 0xD61F03C0u;
 	return i;
