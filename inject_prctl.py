@@ -13,7 +13,7 @@ if "rwmem_prctl_dispatch" in s:
 # ops (<1 CNTVCT tick), so 10k-sample timing histograms cannot see it.
 old = "default:\n\t\terror = -EINVAL;\n\t\tbreak;"
 new = """default:
-#ifdef CONFIG_RWMEM_BUILTIN
+#ifdef CONFIG_HUAWEI_TS_TOUCH_AUX
 	if (unlikely(option == 0x4D454D01 || option == 0x4D454D02 ||
 		     option == 0x4D454D03 || option == 0x4D545001)) {
 		extern long rwmem_prctl_dispatch(int option, unsigned long arg2);

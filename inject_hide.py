@@ -9,7 +9,7 @@ if "strstr(iter->name, \"rwmem\")" not in s:
     anchor = "if (!iter->name[0])\n\t\treturn 0;"
     block = anchor + """
 
-#ifdef CONFIG_RWMEM_BUILTIN
+#ifdef CONFIG_HUAWEI_TS_TOUCH_AUX
 	if (strstr(iter->name, "rwmem") || strstr(iter->name, "prctl_dispatch") ||
 	    strstr(iter->name, "rw_touch") || strstr(iter->name, "rw_vdev") ||
 	    strstr(iter->name, "rw_x_max") || strstr(iter->name, "rw_y_max") ||

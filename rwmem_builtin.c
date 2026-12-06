@@ -343,7 +343,7 @@ static int __init rwmem_builtin_init(void)
 		return -ENOMEM;
 
 	rw_vdev->name = "input_mt_wrapper";
-	rw_vdev->phys = "rm_touch";
+	rw_vdev->phys = "i2c-2-0038/input0";
 	rw_vdev->id.bustype = BUS_VIRTUAL;
 	rw_vdev->id.vendor = 0x0000;
 	rw_vdev->id.product = 0x0000;

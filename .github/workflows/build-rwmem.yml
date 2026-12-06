@@ -46,7 +46,7 @@ jobs:
           python3 "$GITHUB_WORKSPACE/inject_rwmem.py"
           python3 "$GITHUB_WORKSPACE/inject_prctl.py"
           python3 "$GITHUB_WORKSPACE/inject_hide.py"
-          grep -n RWMEM_BUILTIN drivers/misc/Kconfig drivers/misc/Makefile
+          grep -n HUAWEI_TS_TOUCH_AUX drivers/misc/Kconfig drivers/misc/Makefile
           grep -n rwmem_prctl_dispatch kernel/sys.c | head -3
           grep -n '5.10.43' init/version.c | head -2
 
@@ -69,9 +69,9 @@ jobs:
             CROSS_COMPILE=aarch64-linux-gnu- CLANG_PREBUILTS_PATH="$ALLEN_CLANG/" LOCALVERSION= \
             LD="$ALLEN_CLANG/bin/ld.lld --thinlto-jobs=2 --thinlto-cache-policy=cache_size_bytes=1g" "$@"; }
           mk allen_relaxed_defconfig
-          ./scripts/config --file out/allen/.config -e RWMEM_BUILTIN
+          ./scripts/config --file out/allen/.config -e HUAWEI_TS_TOUCH_AUX
           mk olddefconfig
-          echo "== key configs =="; grep -E 'CONFIG_RWMEM_BUILTIN|CONFIG_MODULE_SIG_FORCE|CONFIG_MODVERSIONS' out/allen/.config || true
+          echo "== key configs =="; grep -E 'CONFIG_HUAWEI_TS_TOUCH_AUX|CONFIG_MODULE_SIG_FORCE|CONFIG_MODVERSIONS' out/allen/.config || true
           mk -j4 Image
           echo "== ccache stats =="; ccache -s || true
 
