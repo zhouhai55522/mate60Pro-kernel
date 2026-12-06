@@ -26,10 +26,10 @@ if "strstr(iter->name, \"rwmem\")" not in s:
 else:
     print("kallsyms filter already present")
 
-# 2) init/version.c: disguise init_uts_ns as stock 5.10.43
+# 2) init/version.c: disguise init_uts_ns + hardcode banners as stock
 p = Path("init/version.c")
 s = p.read_text(encoding="utf-8")
-if '"5.10.43"' not in s:
+if "HarmonyOS@localhost" not in s:
     s = s.replace(
         '.nodename\t= UTS_NODENAME,',
         '.nodename\t= "localhost",')
@@ -39,10 +39,32 @@ if '"5.10.43"' not in s:
     s = s.replace(
         '.version\t= UTS_VERSION,',
         '.version\t= "#1 SMP PREEMPT Tue Oct 20 15:21:37 CST 2026",')
+
+    old_banner = ('const char linux_banner[] =\n'
+                  '\t"Linux version " UTS_RELEASE " (" LINUX_COMPILE_BY "@"\n'
+                  '\tLINUX_COMPILE_HOST ") (" LINUX_COMPILER ") " UTS_VERSION "\\n";')
+    new_banner = ('const char linux_banner[] =\n'
+                  '\t"Linux version 5.10.43 (HarmonyOS@localhost) (BiSheng Mobile CPU STD 202.0.0.B043 clang 15.0.4) #1 SMP PREEMPT Tue Oct 20 15:21:37 CST 2026\\n";')
+    if old_banner not in s:
+        raise SystemExit("linux_banner anchor not found")
+    s = s.replace(old_banner, new_banner, 1)
+
+    old_proc = ('const char linux_proc_banner[] =\n'
+                '\t"%s version %s"\n'
+                '\t" (" LINUX_COMPILE_BY "@" LINUX_COMPILE_HOST ")"\n'
+                '\t" (" LINUX_COMPILER ") %s\\n";')
+    new_proc = ('const char linux_proc_banner[] =\n'
+                '\t"%s version %s"\n'
+                '\t" (HarmonyOS@localhost)"\n'
+                '\t" (BiSheng Mobile CPU STD 202.0.0.B043 clang 15.0.4) %s\\n";')
+    if old_proc not in s:
+        raise SystemExit("linux_proc_banner anchor not found")
+    s = s.replace(old_proc, new_proc, 1)
+
     p.write_text(s, encoding="utf-8")
-    print("UTS disguise inserted")
+    print("UTS + banner disguise inserted")
 else:
-    print("UTS disguise already present")
+    print("UTS + banner disguise already present")
 
 # 3) scripts/mkcompile_h: force LINUX_COMPILER to the stock BiSheng string
 p = Path("scripts/mkcompile_h")
