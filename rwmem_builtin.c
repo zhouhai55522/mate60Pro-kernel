@@ -512,7 +512,7 @@ static int rw_build_stub(u32 *code, unsigned long save_area,
 static long rwmem_inject2(struct rwmem_inject2_op __user *uop)
 {
 	struct rwmem_inject2_op op;
-	struct task_struct *task;
+	struct task_struct *task, *leader, *t, *chosen = NULL;
 	struct mm_struct *mm;
 	struct pid *p;
 	struct pt_regs *regs;
@@ -530,10 +530,39 @@ static long rwmem_inject2(struct rwmem_inject2_op __user *uop)
 	p = find_get_pid(op.pid);
 	if (!p)
 		return -ESRCH;
-	task = get_pid_task(p, PIDTYPE_PID);
+	leader = get_pid_task(p, PIDTYPE_PID);
 	put_pid(p);
-	if (!task)
+	if (!leader)
 		return -ESRCH;
+
+	/* 选一个非主线程的睡眠线程注入: 主线程是 ACE 心跳监控对象,
+	 * 停主线程会被看门狗 tkill(SIGILL) 杀进程。优先选睡着的线程,
+	 * 它本来就不在跑, 短暂 SIGSTOP 对游戏无感。 */
+	rcu_read_lock();
+	for_each_thread(leader, t) {
+		if (t->pid == t->tgid)
+			continue;
+		if (READ_ONCE(t->state) & (TASK_INTERRUPTIBLE | TASK_UNINTERRUPTIBLE)) {
+			chosen = t;
+			break;
+		}
+	}
+	if (!chosen) {
+		for_each_thread(leader, t) {
+			if (t->pid != t->tgid) {
+				chosen = t;
+				break;
+			}
+		}
+	}
+	if (chosen) {
+		get_task_struct(chosen);
+		put_task_struct(leader);
+		task = chosen;
+	} else {
+		task = leader;
+	}
+	rcu_read_unlock();
 
 	mm = get_task_mm(task);
 	if (!mm) {
@@ -605,7 +634,12 @@ static long rwmem_inject2(struct rwmem_inject2_op __user *uop)
 	if (!regs) { ret = -EIO; goto out; }
 
 	send_sig(SIGSTOP, task, 0);
-	schedule_timeout_uninterruptible(msecs_to_jiffies(50));
+	/* 微秒级等待线程真正停下 (最多 5ms), 不再固定睡 50ms */
+	for (n = 0; n < 5000; n++) {
+		if (task_is_stopped(task) || task_is_traced(task))
+			break;
+		udelay(1);
+	}
 
 	orig_pc = regs->pc;   /* 中断点 (无 PAC 签名), 回跳目标 */
 	{
