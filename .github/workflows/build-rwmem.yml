@@ -7,33 +7,61 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Cache clang toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/clang
+          key: clang-r416183b1-arrow-v1
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-allen-v2-${{ github.sha }}
+          restore-keys: |
+            ccache-allen-v2-
+
       - name: Install deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y bc bison flex libssl-dev libelf-dev build-essential python3 git curl gcc-aarch64-linux-gnu
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev build-essential python3 git curl gcc-aarch64-linux-gnu ccache
+
       - name: Get Android Clang r416183b1
         run: |
-          git clone --depth 1 https://github.com/ArrowOS-Devices/android_prebuilts_clang_host_linux-x86_clang-r416183b1 $HOME/clang
-          $HOME/clang/bin/clang --version | head -3
-          head -1 $HOME/clang/AndroidVersion.txt || true
+          if [ ! -x "$HOME/clang/bin/clang" ]; then
+            git clone --depth 1 https://github.com/ArrowOS-Devices/android_prebuilts_clang_host_linux-x86_clang-r416183b1 "$HOME/clang"
+          fi
+          "$HOME/clang/bin/clang" --version | head -2
+          head -1 "$HOME/clang/AndroidVersion.txt" || true
+
       - name: Clone kernel source
         run: git clone --depth 1 https://github.com/SkipM4/android_kernel_huawei_allen allen
+
       - name: Inject rwmem driver
         run: |
           set -eux
           cd allen
-          echo "workspace=$GITHUB_WORKSPACE"
-          ls -l "$GITHUB_WORKSPACE/rwmem_builtin.c" "$GITHUB_WORKSPACE/inject_rwmem.py"
           cp "$GITHUB_WORKSPACE/rwmem_builtin.c" drivers/misc/rwmem_builtin.c
           python3 "$GITHUB_WORKSPACE/inject_rwmem.py"
           python3 "$GITHUB_WORKSPACE/inject_prctl.py"
           grep -n RWMEM_BUILTIN drivers/misc/Kconfig drivers/misc/Makefile
           grep -n rwmem_prctl_dispatch kernel/sys.c | head -3
+
       - name: Configure and build
         run: |
           cd allen
-          export ALLEN_CLANG=$HOME/clang
+          export ALLEN_CLANG="$HOME/clang"
           export PATH="$ALLEN_CLANG/bin:$PATH"
+          export CCACHE_DIR="$HOME/.ccache"
+          export CCACHE_COMPRESS=1
+          export CCACHE_MAXSIZE=4G
+          export CCACHE_PATH="$ALLEN_CLANG/bin"
+          # ccache via PATH shim for clang
+          mkdir -p "$HOME/ccache-bin"
+          ln -sf "$(command -v ccache)" "$HOME/ccache-bin/clang"
+          export PATH="$HOME/ccache-bin:$ALLEN_CLANG/bin:$PATH"
+          ccache -z || true
           mkdir -p out/allen
           mk() { make ARCH=arm64 O=$PWD/out/allen LLVM=1 LLVM_IAS=1 \
             CROSS_COMPILE=aarch64-linux-gnu- CLANG_PREBUILTS_PATH="$ALLEN_CLANG/" LOCALVERSION= \
@@ -42,7 +70,9 @@ jobs:
           ./scripts/config --file out/allen/.config -e RWMEM_BUILTIN
           mk olddefconfig
           echo "== key configs =="; grep -E 'CONFIG_RWMEM_BUILTIN|CONFIG_MODULE_SIG_FORCE|CONFIG_MODVERSIONS' out/allen/.config || true
-          mk -j2 Image
+          mk -j4 Image
+          echo "== ccache stats =="; ccache -s || true
+
       - name: Upload Image
         uses: actions/upload-artifact@v4
         with:
