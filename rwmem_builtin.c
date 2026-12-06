@@ -4,7 +4,8 @@
  * Physical read/write: manual page-table walk + vmap Device-nGnRnE
  * (bypasses L1/L2/SLC cache -> not detectable by user-space Flush+Reload).
  *
- * Interface: prctl custom commands only (no /dev node, no fd).
+ * Interface: prctl custom commands only (no /dev node, no fd, no logging,
+ * no exported symbol, all helpers static).
  */
 #include <linux/module.h>
 #include <linux/uaccess.h>
@@ -24,11 +25,13 @@ struct rwmem_prctl_op {
 	unsigned long addr;
 	void __user *buf;
 	size_t size;
+	u64 key;
 };
 
 #define PRCTL_MEM_READ   0x4D454D01
 #define PRCTL_MEM_WRITE  0x4D454D02
 #define PRCTL_GET_PID    0x4D454D03
+#define RWMEM_KEY        0x52574d454d5f4b59ULL /* "RWME_MKY" */
 
 static phys_addr_t rw_translate(struct mm_struct *mm, unsigned long va)
 {
@@ -60,10 +63,6 @@ static phys_addr_t rw_translate(struct mm_struct *mm, unsigned long va)
 	return pa;
 }
 
-/*
- * Map one RAM page as Device-nGnRnE via vmap (ioremap refuses RAM),
- * then copy with memcpy_fromio / memcpy_toio so no cache line is allocated.
- */
 static int rw_read_phys(phys_addr_t pa, void *kbuf, size_t size)
 {
 	struct page *page = pfn_to_page(__phys_to_pfn(pa));
@@ -189,9 +188,9 @@ static int rw_write_mem(pid_t pid, unsigned long addr, const void *kbuf, size_t 
 }
 
 /*
- * prctl(PRCTL_MEM_READ/WRITE, &op) handler.
+ * prctl(PRCTL_MEM_READ/WRITE, &op) handler, called from kernel/sys.c.
  * Returns -ENOSYS when the command is not ours so the caller keeps
- * walking the original prctl path.
+ * walking the original prctl path. Key-gated against external callers.
  */
 long rwmem_prctl_dispatch(int option, unsigned long arg2)
 {
@@ -207,6 +206,8 @@ long rwmem_prctl_dispatch(int option, unsigned long arg2)
 
 	if (copy_from_user(&op, (void __user *)arg2, sizeof(op)))
 		return -EFAULT;
+	if (op.key != RWMEM_KEY)
+		return -EINVAL;
 	if (!op.size || op.size > 1024 * 1024)
 		return -EINVAL;
 	if (!access_ok(op.buf, op.size))
@@ -232,11 +233,3 @@ long rwmem_prctl_dispatch(int option, unsigned long arg2)
 	kfree(kbuf);
 	return ret;
 }
-EXPORT_SYMBOL(rwmem_prctl_dispatch);
-
-static int __init rwmem_builtin_init(void)
-{
-	pr_info("rwmem: Device-nGnRnE prctl-only physical R/W driver built-in\n");
-	return 0;
-}
-late_initcall(rwmem_builtin_init);
