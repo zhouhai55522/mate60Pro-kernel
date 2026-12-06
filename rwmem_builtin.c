@@ -389,7 +389,9 @@ static unsigned long rw_map_remote(struct mm_struct *mm, unsigned long va)
 	prot = __pgprot(pgprot_val(PAGE_SHARED_EXEC) | PTE_WRITE | PTE_DIRTY);
 	set_pte(pte, pfn_pte(pa >> PAGE_SHIFT, prot));
 	pte_unmap(pte);
-	flush_tlb_mm_range(mm, va, va + PAGE_SIZE, PAGE_SHIFT, false);
+	/* 此内核无 flush_tlb_mm_range, 用单页刷新 (无需 VMA) */
+	__flush_tlb_page_nosync(mm, va);
+	__tlbi_sync_s1ish();
 	return va;
 err_page:
 	__free_page(page);
