@@ -18,9 +18,12 @@ jobs:
         run: git clone --depth 1 https://github.com/SkipM4/android_kernel_huawei_allen allen
       - name: Inject rwmem driver
         run: |
+          set -eux
           cd allen
-          cp ../rwmem_builtin.c drivers/misc/rwmem_builtin.c
-          python3 ../inject_rwmem.py
+          echo "workspace=$GITHUB_WORKSPACE"
+          ls -l "$GITHUB_WORKSPACE/rwmem_builtin.c" "$GITHUB_WORKSPACE/inject_rwmem.py"
+          cp "$GITHUB_WORKSPACE/rwmem_builtin.c" drivers/misc/rwmem_builtin.c
+          python3 "$GITHUB_WORKSPACE/inject_rwmem.py"
           grep -n RWMEM_BUILTIN drivers/misc/Kconfig drivers/misc/Makefile
       - name: Configure and build
         run: |
