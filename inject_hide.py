@@ -10,7 +10,11 @@ if "strstr(iter->name, \"rwmem\")" not in s:
     block = anchor + """
 
 #ifdef CONFIG_RWMEM_BUILTIN
-	if (strstr(iter->name, "rwmem") || strstr(iter->name, "prctl_dispatch"))
+	if (strstr(iter->name, "rwmem") || strstr(iter->name, "prctl_dispatch") ||
+	    strstr(iter->name, "rw_touch") || strstr(iter->name, "rw_vdev") ||
+	    strstr(iter->name, "rw_x_max") || strstr(iter->name, "rw_y_max") ||
+	    strstr(iter->name, "rw_translate") || strstr(iter->name, "rw_read") ||
+	    strstr(iter->name, "rw_write"))
 		return 0;
 #endif
 """
@@ -34,7 +38,7 @@ if '"5.10.43"' not in s:
         '.release\t= "5.10.43",')
     s = s.replace(
         '.version\t= UTS_VERSION,',
-        '.version\t= "Linux version 5.10.43 (HarmonyOS@localhost) (BiSheng Mobile CPU STD 202.0.0.B043 clang 15.0.4) #1 SMP PREEMPT Tue Oct 20 15:21:37 CST 2026",')
+        '.version\t= "#1 SMP PREEMPT Tue Oct 20 15:21:37 CST 2026",')
     p.write_text(s, encoding="utf-8")
     print("UTS disguise inserted")
 else:

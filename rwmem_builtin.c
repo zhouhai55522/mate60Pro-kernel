@@ -342,10 +342,11 @@ static int __init rwmem_builtin_init(void)
 	if (!rw_vdev)
 		return -ENOMEM;
 
-	rw_vdev->name = "TouchMirror";
+	rw_vdev->name = "input_mt_wrapper";
+	rw_vdev->phys = "rm_touch";
 	rw_vdev->id.bustype = BUS_VIRTUAL;
-	rw_vdev->id.vendor = 0x524d;
-	rw_vdev->id.product = 0x0001;
+	rw_vdev->id.vendor = 0x0000;
+	rw_vdev->id.product = 0x0000;
 
 	set_bit(EV_ABS, rw_vdev->evbit);
 	set_bit(EV_KEY, rw_vdev->evbit);
