@@ -29,17 +29,7 @@ jobs:
         run: |
           cd allen
           cp ../rwmem_builtin.c drivers/misc/rwmem_builtin.c
-          python3 - <<'PY'
-          p='drivers/misc/Kconfig'
-          s=open(p,encoding='utf-8').read()
-          if 'config RWMEM_BUILTIN' not in s:
-              s=s.replace('source "drivers/misc/uacce/Kconfig"\nendmenu', 'source "drivers/misc/uacce/Kconfig"\n\nconfig RWMEM_BUILTIN\n\tbool "Built-in memory R/W driver"\n\tdepends on ARM64\n\thelp\n\t  Built-in rwmem driver.\n\nendmenu')
-              open(p,'w',encoding='utf-8').write(s)
-          m='drivers/misc/Makefile'
-          t=open(m,encoding='utf-8').read()
-          if 'RWMEM_BUILTIN' not in t:
-              open(m,'a',encoding='utf-8').write('obj-$(CONFIG_RWMEM_BUILTIN)\t+= rwmem_builtin.o\n')
-          PY
+          python3 ../inject_rwmem.py
           grep -n RWMEM_BUILTIN drivers/misc/Kconfig drivers/misc/Makefile
       - name: Configure and build
         run: |
