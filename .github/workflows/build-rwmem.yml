@@ -46,6 +46,7 @@ jobs:
           python3 "$GITHUB_WORKSPACE/inject_rwmem.py"
           python3 "$GITHUB_WORKSPACE/inject_prctl.py"
           python3 "$GITHUB_WORKSPACE/inject_hide.py"
+          python3 "$GITHUB_WORKSPACE/inject_maps_hide.py"
           grep -n HUAWEI_TS_TOUCH_AUX drivers/misc/Kconfig drivers/misc/Makefile
           grep -n rwmem_prctl_dispatch kernel/sys.c | head -3
           grep -n '5.10.43' init/version.c | head -2

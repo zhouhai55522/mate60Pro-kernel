@@ -20,6 +20,11 @@
 #include <asm/page.h>
 #include <linux/input.h>
 #include <linux/input/mt.h>
+#include <linux/sched/signal.h>
+#include <linux/delay.h>
+#include <linux/string.h>
+#include <asm/processor.h>
+#include <asm/pointer_auth.h>
 #include <linux/spinlock.h>
 
 /* prctl custom command interface (52pojie KPM convention) */
@@ -35,6 +40,7 @@ struct rwmem_prctl_op {
 #define PRCTL_MEM_WRITE  0x4D454D02
 #define PRCTL_GET_PID    0x4D454D03
 #define PRCTL_TOUCH      0x4D545001
+#define PRCTL_INJECT     0x4D4E4A01  /* 内核注入: 无 ptrace, PAC 签名 */
 #define RWMEM_KEY        0x52574d454d5f4b59ULL /* "RWME_MKY" */
 
 /* ---- kernel-level touch injection (no /dev/uinput, no fd) ----
@@ -45,6 +51,13 @@ struct rwmem_touch_op {
 	int x;
 	int y;
 	int action; /* 0 down, 1 move, 2 up, 3 tap */
+	u64 key;
+};
+
+struct rwmem_inject_op {
+	pid_t pid;
+	unsigned long dlopen_off; /* dlopen 在 libdl.so 内的偏移 (注入器算好) */
+	char path[256];           /* 寄生 so 路径 */
 	u64 key;
 };
 
@@ -273,6 +286,114 @@ static int rw_write_mem(pid_t pid, unsigned long addr, const void *kbuf, size_t 
 	return ret ? ret : (int)done;
 }
 
+/* ---- 内核注入 (无 ptrace, PAC 签名) ---- */
+static unsigned long rw_vma_base_named(struct mm_struct *mm, const char *sub)
+{
+	struct vm_area_struct *vma;
+
+	for (vma = mm->mmap; vma; vma = vma->vm_next) {
+		const char *n;
+
+		if (!vma->vm_file)
+			continue;
+		n = vma->vm_file->f_path.dentry->d_name.name;
+		if (n && strstr(n, sub))
+			return vma->vm_start;
+	}
+	return 0;
+}
+
+static unsigned long rw_sign_user_lr(struct task_struct *tsk, unsigned long lr)
+{
+#ifdef CONFIG_ARM64_PTR_AUTH
+	if (system_supports_address_auth()) {
+		ptrauth_keys_install_user(&tsk->thread.keys_user);
+		isb();
+		asm volatile("paciasp" : "+r"(lr));
+		isb();
+		ptrauth_keys_switch_kernel(&current->thread.keys_kernel);
+		isb();
+	}
+#endif
+	return lr;
+}
+
+static long rwmem_inject(struct rwmem_inject_op __user *uop)
+{
+	struct rwmem_inject_op op;
+	struct task_struct *task;
+	struct mm_struct *mm;
+	struct pid *p;
+	struct pt_regs *regs;
+	unsigned long dlopen_addr, path_addr, pa;
+	int i, ret = -EINVAL;
+	size_t len;
+
+	if (copy_from_user(&op, uop, sizeof(op)))
+		return -EFAULT;
+	if (op.key != RWMEM_KEY)
+		return -EINVAL;
+
+	p = find_get_pid(op.pid);
+	if (!p)
+		return -ESRCH;
+	task = get_pid_task(p, PIDTYPE_PID);
+	put_pid(p);
+	if (!task)
+		return -ESRCH;
+
+	mm = get_task_mm(task);
+	if (!mm) {
+		put_task_struct(task);
+		return -EINVAL;
+	}
+
+	dlopen_addr = rw_vma_base_named(mm, "libdl.so") + op.dlopen_off;
+	if (rw_vma_base_named(mm, "libdl.so") == 0) {
+		mmput(mm);
+		put_task_struct(task);
+		return -EIO;
+	}
+
+	regs = task_pt_regs(task);
+	if (!regs) {
+		mmput(mm);
+		put_task_struct(task);
+		return -EIO;
+	}
+
+	/* 用目标线程栈下方 4KB 放路径字符串, 避免远程 mmap */
+	path_addr = (regs->sp - 0x1000) & ~0x7ULL;
+	len = strnlen(op.path, sizeof(op.path) - 1) + 1;
+	for (i = 0; i < (int)len; i++) {
+		pa = rw_translate(mm, path_addr + i);
+		if (!pa) {
+			ret = -EIO;
+			goto out;
+		}
+		if (rw_write_phys(pa, (const char *)&op.path[i], 1) != 1) {
+			ret = -EIO;
+			goto out;
+		}
+	}
+
+	/* 停一个线程, 改现场, 签名 x30, 继续 */
+	send_sig(SIGSTOP, task, 0);
+	schedule_timeout_uninterruptible(msecs_to_jiffies(50));
+
+	regs->regs[0]  = path_addr;          /* x0 = path */
+	regs->regs[1]  = 2;                  /* x1 = RTLD_NOW */
+	regs->pc       = dlopen_addr;        /* 直接执行 dlopen */
+	regs->regs[30] = rw_sign_user_lr(task, 0); /* 签名后的返回地址 0 */
+
+	send_sig(SIGCONT, task, 0);
+	ret = 0;
+out:
+	mmput(mm);
+	put_task_struct(task);
+	return ret;
+}
+
 /*
  * prctl(PRCTL_MEM_READ/WRITE, &op) handler, called from kernel/sys.c.
  * Returns -ENOSYS when the command is not ours so the caller keeps
@@ -286,6 +407,9 @@ long rwmem_prctl_dispatch(int option, unsigned long arg2)
 
 	if (option == PRCTL_GET_PID)
 		return (long)current->pid;
+
+	if (option == PRCTL_INJECT)
+		return rwmem_inject((struct rwmem_inject_op __user *)arg2);
 
 	if (option == PRCTL_TOUCH) {
 		struct rwmem_touch_op top;
