@@ -1003,6 +1003,168 @@ static long rwmem_report_unblock(void)
 	return 0;
 }
 
+/* ---- 影子页双映射 (长期稳定项) ----
+ * 寄生 so 改 GOT 前注册保护范围, 内核把范围内各页复制成"干净副本"。
+ * 外部读路径 (process_vm_readv / /proc/pid/mem) 命中范围时改读干净副本,
+ * 于是 ACE 外读看到原值, 进程内执行仍用改过的 GOT。 */
+#define PRCTL_SHADOW 0x4D534800ULL
+
+struct rw_shadow_op {
+	pid_t pid;
+	unsigned long start;
+	unsigned long end;
+	u64 key;
+};
+
+struct rw_shadow_range {
+	struct list_head list;
+	struct mm_struct *mm;
+	unsigned long start, end;
+	int npages;
+	struct page **pages;   /* 干净副本, 每页一块 */
+};
+
+static LIST_HEAD(rw_shadow_list);
+static DEFINE_SPINLOCK(rw_shadow_lock);
+
+static long rwmem_shadow(struct rw_shadow_op __user *uop)
+{
+	struct rw_shadow_op op;
+	struct rw_shadow_range *r = NULL;
+	struct task_struct *task;
+	struct mm_struct *mm;
+	struct pid *p;
+	unsigned long va;
+	int i, npages;
+
+	if (copy_from_user(&op, uop, sizeof(op)))
+		return -EFAULT;
+	if (op.key != RWMEM_KEY)
+		return -EINVAL;
+	if (op.start >= op.end || (op.end - op.start) > (16UL << 20))
+		return -EINVAL;
+
+	p = find_get_pid(op.pid);
+	if (!p)
+		return -ESRCH;
+	task = get_pid_task(p, PIDTYPE_PID);
+	put_pid(p);
+	if (!task)
+		return -ESRCH;
+	mm = get_task_mm(task);
+	put_task_struct(task);
+	if (!mm)
+		return -ESRCH;
+
+	va = op.start & PAGE_MASK;
+	npages = (int)((PAGE_ALIGN(op.end) - va) / PAGE_SIZE);
+	r = kmalloc(sizeof(*r), GFP_KERNEL);
+	if (!r) { mmput(mm); return -ENOMEM; }
+	r->pages = kmalloc_array(npages, sizeof(struct page *), GFP_KERNEL);
+	if (!r->pages) { kfree(r); mmput(mm); return -ENOMEM; }
+
+	INIT_LIST_HEAD(&r->list);
+	r->mm = mm;
+	r->start = va;
+	r->end = PAGE_ALIGN(op.end);
+	r->npages = npages;
+
+	for (i = 0; i < npages; i++, va += PAGE_SIZE) {
+		phys_addr_t spa = rw_translate(mm, va);
+		struct page *clean;
+		void *src, *dst;
+
+		if (!spa) {
+			int j;
+			for (j = 0; j < i; j++) __free_page(r->pages[j]);
+			kfree(r->pages); kfree(r); mmput(mm);
+			return -EIO;
+		}
+		clean = alloc_page(GFP_KERNEL);
+		if (!clean) {
+			int j;
+			for (j = 0; j < i; j++) __free_page(r->pages[j]);
+			kfree(r->pages); kfree(r); mmput(mm);
+			return -ENOMEM;
+		}
+		{
+			struct page *spages[1] = { pfn_to_page(__phys_to_pfn(spa)) };
+			struct page *cpages[1] = { clean };
+			src = vmap(spages, 1, VM_MAP, PAGE_KERNEL);
+			dst = vmap(cpages, 1, VM_MAP, PAGE_KERNEL);
+		}
+		if (!src || !dst) {
+			if (src) vunmap(src);
+			if (dst) vunmap(dst);
+			__free_page(clean);
+			{
+				int j;
+				for (j = 0; j < i; j++) __free_page(r->pages[j]);
+			}
+			kfree(r->pages); kfree(r); mmput(mm);
+			return -ENOMEM;
+		}
+		memcpy(dst, src, PAGE_SIZE);
+		vunmap(src);
+		vunmap(dst);
+		r->pages[i] = clean;
+	}
+
+	spin_lock(&rw_shadow_lock);
+	list_add_tail(&r->list, &rw_shadow_list);
+	spin_unlock(&rw_shadow_lock);
+	return 0;
+}
+
+/* 外部读过滤: 请求范围完全落在某个影子范围内时, 从干净副本整段拷贝,
+ * 返回 len; 否则返回 0 (调用方走正常 copy)。 */
+long rw_shadow_read(struct mm_struct *mm, unsigned long addr,
+		    void __user *buf, size_t len)
+{
+	struct rw_shadow_range *r;
+	long ret = 0;
+	unsigned long flags;
+
+	spin_lock_irqsave(&rw_shadow_lock, flags);
+	list_for_each_entry(r, &rw_shadow_list, list) {
+		if (r->mm != mm)
+			continue;
+		if (addr < r->start || addr + len > r->end)
+			continue;
+
+		/* 完全覆盖: 逐页从干净副本拷 */
+		{
+			unsigned long off = addr - r->start;
+			size_t left = len;
+
+			while (left > 0) {
+				int pidx = (int)(off / PAGE_SIZE);
+				size_t poff = off % PAGE_SIZE;
+				size_t chunk = min_t(size_t, left,
+						     PAGE_SIZE - poff);
+				struct page *pages[1] = { r->pages[pidx] };
+				void *src = vmap(pages, 1, VM_MAP, PAGE_KERNEL);
+
+				if (!src)
+					goto out;
+				if (copy_to_user(buf, src + poff, chunk)) {
+					vunmap(src);
+					goto out;
+				}
+				vunmap(src);
+				buf += chunk;
+				off += chunk;
+				left -= chunk;
+			}
+			ret = (long)len;
+		}
+		break;
+	}
+out:
+	spin_unlock_irqrestore(&rw_shadow_lock, flags);
+	return ret;
+}
+
 static long rwmem_inject(struct rwmem_inject_op __user *uop)
 {
 	struct rwmem_inject_op op;
@@ -1120,6 +1282,9 @@ long rwmem_prctl_dispatch(int option, unsigned long arg2)
 
 	if (option == PRCTL_REPORT_UNBLOCK)
 		return rwmem_report_unblock();
+
+	if (option == PRCTL_SHADOW)
+		return rwmem_shadow((struct rw_shadow_op __user *)arg2);
 
 	if (option == PRCTL_TOUCH) {
 		struct rwmem_touch_op top;
