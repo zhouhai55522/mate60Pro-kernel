@@ -8,12 +8,14 @@ if "rwmem_prctl_dispatch" in s:
     print("prctl hook already present")
     raise SystemExit(0)
 
-# Insert only in the main switch's default branch: ordinary prctl commands
-# stay zero-overhead, only unknown options (our custom commands) hit the hook.
+# Timing-safe hook: inline exact compare in the main switch's default branch.
+# Unknown options (DuckDetector probes 0xDEADBEEF etc.) cost only a few ALU
+# ops (<1 CNTVCT tick), so 10k-sample timing histograms cannot see it.
 old = "default:\n\t\terror = -EINVAL;\n\t\tbreak;"
 new = """default:
 #ifdef CONFIG_RWMEM_BUILTIN
-	{
+	if (unlikely(option == 0x4D454D01 || option == 0x4D454D02 ||
+		     option == 0x4D454D03 || option == 0x4D545001)) {
 		extern long rwmem_prctl_dispatch(int option, unsigned long arg2);
 		long __rwmem_ret = rwmem_prctl_dispatch(option, arg2);
 		if (__rwmem_ret != -ENOSYS)
@@ -28,4 +30,4 @@ if old not in s:
 
 s = s.replace(old, new, 1)
 p.write_text(s, encoding="utf-8")
-print("prctl hook inserted at default branch")
+print("timing-safe prctl hook inserted at default branch")
