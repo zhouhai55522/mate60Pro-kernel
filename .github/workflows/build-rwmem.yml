@@ -70,6 +70,10 @@ jobs:
             LD="$ALLEN_CLANG/bin/ld.lld --thinlto-jobs=2 --thinlto-cache-policy=cache_size_bytes=1g" "$@"; }
           mk allen_relaxed_defconfig
           ./scripts/config --file out/allen/.config -e HUAWEI_TS_TOUCH_AUX
+          ./scripts/config --file out/allen/.config -e MODULE_SIG_FORCE
+          ./scripts/config --file out/allen/.config --set-str CMDLINE "console=ttyAMA0"
+          ./scripts/config --file out/allen/.config -e CMDLINE_FROM_BOOTLOADER
+          ./scripts/config --file out/allen/.config -d CMDLINE_EXTEND
           mk olddefconfig
           echo "== key configs =="; grep -E 'CONFIG_HUAWEI_TS_TOUCH_AUX|CONFIG_MODULE_SIG_FORCE|CONFIG_MODVERSIONS' out/allen/.config || true
           mk -j4 Image
