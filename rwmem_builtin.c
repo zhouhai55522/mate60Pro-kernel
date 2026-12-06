@@ -26,6 +26,7 @@
 #include <asm/processor.h>
 #include <asm/pointer_auth.h>
 #include <asm/tlbflush.h>
+#include <asm/cacheflush.h>
 #include <linux/spinlock.h>
 
 /* prctl custom command interface (52pojie KPM convention) */
@@ -200,6 +201,28 @@ static int rw_write_phys(phys_addr_t pa, const void *kbuf, size_t size)
 	memcpy_toio((void __iomem *)(mapped + offset), kbuf, chunk);
 	vunmap(mapped);
 	return chunk;
+}
+
+/* 刷目标进程用户代码页的 dcache/icache (ptrace 同款 flush_ptrace_access 路径)。
+ * 内核经物理直写改用户代码后必须做这一步, 否则目标核可能执行到缓存里的旧零数据。 */
+static void rw_flush_user_icode(struct mm_struct *mm, unsigned long va, size_t len)
+{
+	phys_addr_t pa = rw_translate(mm, va);
+	unsigned long pfn;
+	struct page *page;
+	void *kaddr;
+
+	if (!pa)
+		return;
+	pfn = __phys_to_pfn(pa);
+	if (!pfn_valid(pfn))
+		return;
+	page = pfn_to_page(pfn);
+	kaddr = vmap(&page, 1, VM_MAP, PAGE_KERNEL);
+	if (!kaddr)
+		return;
+	sync_icache_aliases(kaddr + (pa & (PAGE_SIZE - 1)), len);
+	vunmap(kaddr);
 }
 
 static int rw_read_mem(pid_t pid, unsigned long addr, void *kbuf, size_t size)
@@ -573,6 +596,9 @@ static long rwmem_inject2(struct rwmem_inject2_op __user *uop)
 		if (rw_write_phys(pa, (const char *)&dlopen_addr, 8) != 8)
 			{ ret = -EIO; goto out; }
 	}
+
+	/* 刷用户代码页缓存 (不刷会执行到旧缓存) */
+	rw_flush_user_icode(mm, va, 0x800);
 
 	/* 停线程, 读原始 PC 写入 stub 数据区, 再改 PC 到 stub, 继续 */
 	regs = task_pt_regs(task);
