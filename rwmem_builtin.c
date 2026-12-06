@@ -364,21 +364,26 @@ static unsigned long rw_map_remote(struct mm_struct *mm, unsigned long va)
 	pgd = pgd_offset(mm, va);
 	if (pgd_none(*pgd) || pgd_bad(*pgd))
 		return 0;
-	p4d = p4d_offset(pgd, va);
-	if (p4d_none(*p4d) || p4d_bad(*p4d))
+	p4d = p4d_alloc(mm, pgd, va);
+	if (!p4d)
 		return 0;
-	pud = pud_offset(p4d, va);
-	if (pud_none(*pud) || pud_bad(*pud))
+	pud = pud_alloc(mm, p4d, va);
+	if (!pud)
 		return 0;
-	pmd = pmd_offset(pud, va);
-	if (pmd_none(*pmd) || pmd_bad(*pmd))
+	pmd = pmd_alloc(mm, pud, va);
+	if (!pmd)
 		return 0;
-	pte = pte_offset_kernel(pmd, va);
-	if (pte_present(*pte))
+	pte = pte_alloc_map(mm, pmd, va);
+	if (!pte)
+		return 0;
+	if (pte_present(*pte)) {
+		pte_unmap(pte);
 		return 0;  /* 已映射 */
+	}
 
 	set_pte(pte, pfn_pte(pa >> PAGE_SHIFT, PAGE_KERNEL_EXEC));
 	flush_tlb_page(find_vma(mm, va), va);
+	pte_unmap(pte);
 	return va;
 }
 
