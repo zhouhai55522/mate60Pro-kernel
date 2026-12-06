@@ -48,8 +48,8 @@ else:
 p = Path("scripts/mkcompile_h")
 s = p.read_text(encoding="utf-8")
 if "BiSheng Mobile CPU STD" not in s:
-    old = r"""printf '#define LINUX_COMPILER "%s"\n' "$CC_VERSION, $LD_VERSION""""
-    new = r"""printf '#define LINUX_COMPILER "%s"\n' "BiSheng Mobile CPU STD 202.0.0.B043 clang 15.0.4""""
+    old = "printf '#define LINUX_COMPILER \"%s\"\\n' \"$CC_VERSION, $LD_VERSION\""
+    new = "printf '#define LINUX_COMPILER \"%s\"\\n' \"BiSheng Mobile CPU STD 202.0.0.B043 clang 15.0.4\""
     if old not in s:
         raise SystemExit("mkcompile_h LINUX_COMPILER anchor not found")
     s = s.replace(old, new, 1)
