@@ -1,0 +1,65 @@
+name: build-rwmem
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    steps:
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          swap-storage: true
+      - name: Install deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev build-essential python3 git curl gcc-aarch64-linux-gnu
+      - name: Get Android Clang r416183b1
+        run: |
+          mkdir -p $HOME/clang && cd $HOME/clang
+          curl -fL -o clang.tar.gz "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r416183b1.tar.gz"
+          tar xzf clang.tar.gz
+          $HOME/clang/bin/clang --version | head -3
+          head -1 $HOME/clang/AndroidVersion.txt || true
+      - name: Clone kernel source
+        run: git clone --depth 1 https://github.com/SkipM4/android_kernel_huawei_allen allen
+      - name: Inject rwmem driver
+        run: |
+          cd allen
+          cp ../rwmem_builtin.c drivers/misc/rwmem_builtin.c
+          python3 - <<'PY'
+          p='drivers/misc/Kconfig'
+          s=open(p,encoding='utf-8').read()
+          if 'config RWMEM_BUILTIN' not in s:
+              s=s.replace('source "drivers/misc/uacce/Kconfig"\nendmenu', 'source "drivers/misc/uacce/Kconfig"\n\nconfig RWMEM_BUILTIN\n\tbool "Built-in memory R/W driver"\n\tdepends on ARM64\n\thelp\n\t  Built-in rwmem driver.\n\nendmenu')
+              open(p,'w',encoding='utf-8').write(s)
+          m='drivers/misc/Makefile'
+          t=open(m,encoding='utf-8').read()
+          if 'RWMEM_BUILTIN' not in t:
+              open(m,'a',encoding='utf-8').write('obj-$(CONFIG_RWMEM_BUILTIN)\t+= rwmem_builtin.o\n')
+          PY
+          grep -n RWMEM_BUILTIN drivers/misc/Kconfig drivers/misc/Makefile
+      - name: Configure and build
+        run: |
+          cd allen
+          export ALLEN_CLANG=$HOME/clang
+          export PATH="$ALLEN_CLANG/bin:$PATH"
+          mkdir -p out/allen
+          mk() { make ARCH=arm64 O=$PWD/out/allen LLVM=1 LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- CLANG_PREBUILTS_PATH="$ALLEN_CLANG/" LOCALVERSION= \
+            LD="$ALLEN_CLANG/bin/ld.lld --thinlto-jobs=2 --thinlto-cache-policy=cache_size_bytes=1g" "$@"; }
+          mk allen_relaxed_defconfig
+          ./scripts/config --file out/allen/.config -e RWMEM_BUILTIN
+          mk olddefconfig
+          echo "== key configs =="; grep -E 'CONFIG_RWMEM_BUILTIN|CONFIG_MODULE_SIG_FORCE|CONFIG_MODVERSIONS' out/allen/.config || true
+          mk -j2 Image
+      - name: Upload Image
+        uses: actions/upload-artifact@v4
+        with:
+          name: allen-Image-rwmem
+          path: allen/out/allen/arch/arm64/boot/Image
+          if-no-files-found: error
