@@ -1743,3 +1743,23 @@ void rw_diag_init(void)
 	rw_diag_pid = 0;
 	memset(rw_diag_ring, 0, sizeof(rw_diag_ring));
 }
+
+/* ---- DPU ioctl 记录钩子（内核直绘第一步：抓帧提交命令码） ----
+ * res_mgr.c 的 dpu_res_ioctl 开头调用本函数（inject_dpu.py 注入）。
+ * 诊断模式开着时，把每次 dpu_res ioctl 的 cmd + arg 前 8 字节写进诊断环形缓冲。
+ * 抓一帧后 diag_read dump 即可得到真实命令码与 buffer 结构。 */
+#define DIAG_EV_DPU_IOCTL 0xE0000008u
+
+void rw_dpu_ioctl_hook(uint32_t cmd, unsigned long arg)
+{
+	u8 buf[8] = {0};
+	u32 a = 0, b = 0;
+
+	if (!rw_diag_on)
+		return;
+	if (arg && copy_from_user(buf, (void __user *)arg, sizeof(buf)) == 0) {
+		memcpy(&a, buf, 4);
+		memcpy(&b, buf + 4, 4);
+	}
+	rw_diag_add(DIAG_EV_DPU_IOCTL, cmd, (u32)(arg >> 32), (u32)arg, a, b);
+}
