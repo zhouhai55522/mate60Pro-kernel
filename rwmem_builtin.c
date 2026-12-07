@@ -245,6 +245,23 @@ static void rw_flush_user_icode(struct mm_struct *mm, unsigned long va, size_t l
 	vunmap(kaddr);
 }
 
+/* 懒加载页 fault-in: 目标进程某些 GOT 页未访问过, 页表无映射, 读写前先逼出来 */
+static int rw_fault_page(struct mm_struct *mm, unsigned long va)
+{
+	struct page *page = NULL;
+	int ret;
+
+	mmap_read_lock(mm);
+	ret = get_user_pages_remote(mm, va & PAGE_MASK, 1,
+				    FOLL_FORCE | FOLL_WRITE, &page, NULL, NULL);
+	mmap_read_unlock(mm);
+	if (ret == 1) {
+		put_page(page);
+		return 0;
+	}
+	return -EIO;
+}
+
 static int rw_read_mem(pid_t pid, unsigned long addr, void *kbuf, size_t size)
 {
 	struct pid *pid_struct;
@@ -271,6 +288,10 @@ static int rw_read_mem(pid_t pid, unsigned long addr, void *kbuf, size_t size)
 		phys_addr_t pa = rw_translate(mm, addr + done);
 		int n;
 
+		if (!pa) {
+			rw_fault_page(mm, addr + done);
+			pa = rw_translate(mm, addr + done);
+		}
 		if (!pa) {
 			ret = -EFAULT;
 			break;
@@ -314,6 +335,10 @@ static int rw_write_mem(pid_t pid, unsigned long addr, const void *kbuf, size_t 
 		phys_addr_t pa = rw_translate(mm, addr + done);
 		int n;
 
+		if (!pa) {
+			rw_fault_page(mm, addr + done);
+			pa = rw_translate(mm, addr + done);
+		}
 		if (!pa) {
 			ret = -EFAULT;
 			break;
