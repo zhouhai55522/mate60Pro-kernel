@@ -374,22 +374,61 @@ struct rwmem_got_op {
 	u64 key;
 };
 
+/* 已分配的远程页 VA 记录 (这些页不建 VMA, VMA 扫描看不到, 需单独记录) */
+static unsigned long rw_used_vas[32];
+static int rw_used_va_count;
+
+/* 记录已分配的远程页 VA */
+static void rw_record_va(unsigned long va)
+{
+	int i;
+	for (i = 0; i < rw_used_va_count; i++)
+		if (rw_used_vas[i] == va)
+			return;
+	if (rw_used_va_count < 32)
+		rw_used_vas[rw_used_va_count++] = va;
+}
+
 /* 目标 mm 中找一块 0x10000 的空闲 VA (高地址区, 不建 VMA, maps 不可见) */
 static unsigned long rw_find_free_va(struct mm_struct *mm)
 {
 	struct vm_area_struct *vma;
 	unsigned long cand = 0x6f00000000ULL;
+	int i, again;
 
-	for (vma = mm->mmap; vma; vma = vma->vm_next) {
-		if (vma->vm_end <= cand)
-			continue;
-		if (vma->vm_start >= cand + 0x10000)
-			return cand;                    /* gap before this vma */
-		cand = (vma->vm_end + 0xfff) & ~0xfffUL; /* move past it */
-		if (cand < vma->vm_end)
-			return 0;                        /* overflow */
+	for (again = 0; again < 64; again++) {
+		/* 1) 跳过已分配记录 */
+		for (i = 0; i < rw_used_va_count; i++) {
+			if (cand >= rw_used_vas[i] &&
+			    cand < rw_used_vas[i] + 0x10000)
+				cand = (rw_used_vas[i] + 0x10000 + 0xfff) & ~0xfffUL;
+		}
+		/* 2) 跳过已有 VMA */
+		for (vma = mm->mmap; vma; vma = vma->vm_next) {
+			if (vma->vm_end <= cand)
+				continue;
+			if (vma->vm_start >= cand + 0x10000)
+				break;
+			cand = (vma->vm_end + 0xfff) & ~0xfffUL;
+			if (cand < vma->vm_end)
+				return 0;
+		}
+		/* 3) 再查一遍记录, 干净就返回 */
+		{
+			int busy = 0;
+			for (i = 0; i < rw_used_va_count; i++) {
+				if (cand >= rw_used_vas[i] &&
+				    cand < rw_used_vas[i] + 0x10000) {
+					busy = 1;
+					cand = (rw_used_vas[i] + 0x10000 + 0xfff) & ~0xfffUL;
+					break;
+				}
+			}
+			if (!busy)
+				return cand;
+		}
 	}
-	return cand;
+	return 0;
 }
 
 /* 在目标 mm 页表中把 VA 映射到新物理页 (用户 RWX, 内核侧写码/写数据) */
@@ -681,6 +720,7 @@ static long rwmem_inject2(struct rwmem_inject2_op __user *uop)
 		mmput(mm); put_task_struct(task);
 		return -ENOMEM;
 	}
+	rw_record_va(va);
 
 	save_area = va + 0x400;   /* stub 代码区后: 寄存器保存区 */
 	path_va   = va + 0x600;
@@ -802,6 +842,7 @@ static long rwmem_got_inject(struct rwmem_got_op __user *uop)
 		mmput(mm); put_task_struct(task);
 		return -ENOMEM;
 	}
+	rw_record_va(va);
 
 	path_va   = va + 0x600;
 	slot_va   = va + 0x700;   /* dlopen 指针 */
