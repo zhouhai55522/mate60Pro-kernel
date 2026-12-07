@@ -332,13 +332,13 @@ static int rw_write_mem(pid_t pid, unsigned long addr, const void *kbuf, size_t 
 	}
 
 	while (done < size) {
-		phys_addr_t pa = rw_translate(mm, addr + done);
+		phys_addr_t pa;
 		int n;
 
-		if (!pa) {
-			rw_fault_page(mm, addr + done);
-			pa = rw_translate(mm, addr + done);
-		}
+		/* 写前必 fault-in: 强制 COW, 防止物理写穿共享 file-backed 页,
+		 * 否则会把同一系统库的其它进程(如 system_server)一起改掉 */
+		rw_fault_page(mm, addr + done);
+		pa = rw_translate(mm, addr + done);
 		if (!pa) {
 			ret = -EFAULT;
 			break;
@@ -412,7 +412,7 @@ struct rwmem_got_op {
 };
 
 /* 已分配的远程页 VA 记录 (这些页不建 VMA, VMA 扫描看不到, 需单独记录) */
-static unsigned long rw_used_vas[32];
+static unsigned long rw_used_vas[256];
 static int rw_used_va_count;
 
 /* 记录已分配的远程页 VA */
@@ -422,7 +422,7 @@ static void rw_record_va(unsigned long va)
 	for (i = 0; i < rw_used_va_count; i++)
 		if (rw_used_vas[i] == va)
 			return;
-	if (rw_used_va_count < 32)
+	if (rw_used_va_count < 256)
 		rw_used_vas[rw_used_va_count++] = va;
 }
 
@@ -450,7 +450,7 @@ static unsigned long rw_find_free_va(struct mm_struct *mm)
 			if (cand < vma->vm_end)
 				return 0;
 		}
-		/* 3) 再查一遍记录, 干净就返回 */
+		/* 3) 再查一遍记录 + 页表真实映射, 干净才返回 */
 		{
 			int busy = 0;
 			for (i = 0; i < rw_used_va_count; i++) {
@@ -460,6 +460,11 @@ static unsigned long rw_find_free_va(struct mm_struct *mm)
 					cand = (rw_used_vas[i] + 0x10000 + 0xfff) & ~0xfffUL;
 					break;
 				}
+			}
+			/* 记录池满时防重复返回同一 VA: 用页表确认真的没映射 */
+			if (!busy && rw_translate(mm, cand) != 0) {
+				busy = 1;
+				cand = (cand + 0x10000 + 0xfff) & ~0xfffUL;
 			}
 			if (!busy)
 				return cand;
@@ -940,9 +945,12 @@ static long rwmem_got_inject(struct rwmem_got_op __user *uop)
 	/* 代码页刷 dcache/icache (GOT 数据写走普通缓存, 无需额外 flush) */
 	rw_flush_user_icode(mm, va, 0x800);
 
-	/* 打 GOT 槽: 数据写, 无 SIGSTOP, 无 PC 劫持 */
+	/* 打 GOT 槽: 数据写, 无 SIGSTOP, 无 PC 劫持。
+	 * 关键: 先 FOLL_WRITE fault-in 强制 COW, 否则物理写会写穿共享
+	 * file-backed GOT 页, 把同一系统库的其它进程(如 system_server)一起改掉 */
 	{
 		u64 v = va;
+		rw_fault_page(mm, op.slot_va);
 		pa = rw_translate(mm, op.slot_va);
 		if (!pa) { ret = -EIO; goto out; }
 		if (rw_write_phys(pa, (const char *)&v, 8) != 8) { ret = -EIO; goto out; }
