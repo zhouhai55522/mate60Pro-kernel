@@ -1761,5 +1761,5 @@ void rw_dpu_ioctl_hook(uint32_t cmd, unsigned long arg)
 		memcpy(&a, buf, 4);
 		memcpy(&b, buf + 4, 4);
 	}
-	rw_diag_add(DIAG_EV_DPU_IOCTL, cmd, (u32)(arg >> 32), (u32)arg, a, b);
+	rw_diag_add(DIAG_EV_DPU_IOCTL, cmd, (u32)arg, a, b);
 }
