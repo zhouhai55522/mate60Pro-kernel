@@ -160,9 +160,21 @@ static phys_addr_t rw_translate(struct mm_struct *mm, unsigned long va)
 	pud = pud_offset(p4d, va);
 	if (pud_none(*pud) || pud_bad(*pud))
 		return 0;
+	if (pud_sect(*pud)) {
+		/* 1GB 大页映射 (华为系统库可能用) */
+		pa = (phys_addr_t)(pud_pfn(*pud) << PUD_SHIFT) +
+		     (va & (PUD_SIZE - 1));
+		return pa;
+	}
 	pmd = pmd_offset(pud, va);
 	if (pmd_none(*pmd) || pmd_bad(*pmd))
 		return 0;
+	if (pmd_sect(*pmd)) {
+		/* 2MB 大页映射 (华为 .z.so 等系统库) */
+		pa = (phys_addr_t)(pmd_pfn(*pmd) << PMD_SHIFT) +
+		     (va & (PMD_SIZE - 1));
+		return pa;
+	}
 	pte = pte_offset_kernel(pmd, va);
 	if (!pte || pte_none(*pte) || !pte_present(*pte))
 		return 0;
