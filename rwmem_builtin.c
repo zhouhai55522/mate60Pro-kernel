@@ -1912,7 +1912,13 @@ void rw_dpu_present_hook(uint32_t cmd, unsigned long arg, struct fb_info *info)
 	if (stride < xres * 4u)
 		stride = xres * 4u;
 
-	if (cmd != DPU_DISP_PRESENT || !rw_draw_on)
+	if (cmd != DPU_DISP_PRESENT) {
+		/* 观察模式：记录真实 cmd，确认帧提交命令码 */
+		if ((rw_draw_tick++ & 127u) == 0)
+			rw_diag_add(DIAG_EV_DPU_IOCTL, cmd, (u32)arg, 0, 0);
+		return;
+	}
+	if (!rw_draw_on)
 		return;
 
 	/* 抽帧：每 8 次调用画 1 次（入口+出口各一次，120fps 下 ≈ 7.5Hz 重画，静态框足够） */
@@ -1969,7 +1975,7 @@ void rw_dpu_present_hook(uint32_t cmd, unsigned long arg, struct fb_info *info)
 			rw_diag_add(0xD1CE0005u, *(u32 *)&head[8], *(u32 *)&head[12],
 				    stride, xres);
 			if (rw_draw_on) {
-				rw_draw_box_on_dmabuf(db, stride, xres, yres);
+				/* 观察模式：只记录层信息，不写像素（格式未确认前不盲画） */
 				drew = true;
 			}
 		} else {
