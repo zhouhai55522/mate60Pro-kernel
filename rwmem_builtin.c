@@ -36,6 +36,10 @@
 #include <asm/unistd.h>
 #include <linux/socket.h>
 #include <linux/in.h>
+#include <linux/fb.h>
+#include <linux/dma-buf.h>
+#include <linux/dma-mapping.h>
+#include <linux/scatterlist.h>
 
 /* prctl custom command interface (52pojie KPM convention) */
 struct rwmem_prctl_op {
@@ -1752,8 +1756,231 @@ void rw_diag_init(void)
 
 void rw_dpu_ioctl_hook(uint32_t cmd, unsigned long arg)
 {
+	/* fb 高频 ioctl 路径：不再写诊断环，避免冲掉 dpu_res 注册数据 */
+	(void)cmd;
+	(void)arg;
+}
+
+/* dpu_res 专用：记录 ioctl 的 cmd + arg 前 32 字节（layer 注册格式在此） */
+void rw_dpu_res_ioctl_hook(uint32_t cmd, unsigned long arg)
+{
+	u8 buf[32] = {0};
+	u32 w[8] = {0};
+
+	if (!rw_diag_on)
+		return;
+	if (arg && copy_from_user(buf, (void __user *)arg, sizeof(buf)) == 0)
+		memcpy(w, buf, sizeof(w));
+	rw_diag_add(0xD1CE0020u, cmd, (u32)arg, w[0], w[1]);
+	rw_diag_add(0xD1CE0021u, w[2], w[3], w[4], w[5]);
+	rw_diag_add(0xD1CE0022u, w[6], w[7], 0, 0);
+}
+
+/* ---- DPU 直绘 v2：DISP_PRESENT 时向 layer dmabuf 画固定红框 ----
+ * fb0 的 screen_base 不是扫描输出目标（实测用户态 mmap 画框不可见）。
+ * 真实上屏内容 = disp_frame.layer[] 的 dmabuf（DPU 合成扫描）。
+ * 所以：copy_from_user 解析 layer 列表 → dma_buf_get → vmap → 画框 → flush。
+ * 首版：固定红框 100,200-500,400，只画 ≥1MB 的全屏 layer，每帧重画。
+ */
+#define DPU_DISP_PRESENT 0x42404411u
+#define DPU_DRAW_COLOR   0xFFFF0000u  /* BGRA 红 */
+#define DPU_DRAW_X0 100u
+#define DPU_DRAW_Y0 200u
+#define DPU_DRAW_X1 500u
+#define DPU_DRAW_Y1 400u
+#define DPU_DRAW_MIN_BUFSZ 0x100000u  /* 只画 ≥1MB 的 layer（全屏内容） */
+
+struct rw_disp_layer {
+	s32 share_fd;
+	s32 acquired_fence;
+	bool is_protected_mode;
+};
+
+struct rw_disp_frame_head {
+	s32 scene_id;
+	u32 cmdlist_id;
+	u32 layer_count;
+	s32 protected_wch_id;
+	struct rw_disp_layer layer[32];
+};
+
+static int rw_draw_on = 0; /* v7 只观察不画，确认 layer 格式后再开 */
+static u32 rw_draw_tick;
+
+static void rw_kunmap_flush(struct dma_buf *db, unsigned long pg, void *rowbase)
+{
+	/* 只刷写入页的 D-cache，避免全量 begin/end_cpu_access 的开销 */
+	__flush_dcache_area(rowbase, PAGE_SIZE);
+	dma_buf_kunmap(db, pg, rowbase);
+}
+
+static void rw_draw_box_on_dmabuf(struct dma_buf *db, u32 stride, u32 xres, u32 yres)
+{
+	u32 x, y, x0, y0, x1, y1, t = 6; /* 描边线宽 6px */
+	u32 avail, chunk, n;
+	void *rowbase;
+	u32 *row;
+
+	if (!db || db->size < (size_t)xres * 4u * 64u)
+		return;
+	if (stride < xres * 4u)
+		return;
+
+	x0 = DPU_DRAW_X0; y0 = DPU_DRAW_Y0;
+	x1 = DPU_DRAW_X1; y1 = DPU_DRAW_Y1;
+	if (x0 >= xres) x0 = xres - 1;
+	if (y0 >= yres) y0 = yres - 1;
+	if (x1 > xres) x1 = xres;
+	if (y1 > yres) y1 = yres;
+	if (x1 <= x0 || y1 <= y0)
+		return;
+	if ((size_t)(y1 - 1) * stride + (size_t)x1 * 4u > db->size)
+		return;
+
+	n = x1 - x0;
+	for (y = y0; y < y1; y++) {
+		bool edge = (y < y0 + t) || (y + t >= y1);
+		if (!edge && y >= y0 + t && y + t < y1) {
+			/* 中间行：只画左右竖边 */
+			unsigned long off = (unsigned long)y * stride;
+			u32 *row;
+
+			rowbase = dma_buf_kmap(db, off >> PAGE_SHIFT);
+			if (!rowbase)
+				continue;
+			row = (u32 *)((u8 *)rowbase + (off & (PAGE_SIZE - 1)));
+			for (x = x0; x < x0 + t; x++)
+				row[x] = DPU_DRAW_COLOR;
+			for (x = (x1 > t ? x1 - t : x0); x < x1; x++)
+				row[x] = DPU_DRAW_COLOR;
+			rw_kunmap_flush(db, off >> PAGE_SHIFT, rowbase);
+			continue;
+		}
+		/* 上下边：整行画 */
+		unsigned long off = (unsigned long)y * stride;
+		unsigned long pg = off >> PAGE_SHIFT;
+		u32 in = (u32)(off & (PAGE_SIZE - 1));
+		u32 done = 0;
+
+		rowbase = dma_buf_kmap(db, pg);
+		if (!rowbase)
+			continue;
+		avail = (PAGE_SIZE - in) / 4;
+		row = (u32 *)((u8 *)rowbase + in);
+		chunk = n < avail ? n : avail;
+		for (x = 0; x < chunk; x++)
+			row[x] = DPU_DRAW_COLOR;
+		done = chunk;
+		if (done < n) {
+			rw_kunmap_flush(db, pg, rowbase);
+			rowbase = dma_buf_kmap(db, pg + 1);
+			if (rowbase) {
+				row = (u32 *)rowbase;
+				for (x = done; x < n; x++)
+					row[x - done] = DPU_DRAW_COLOR;
+				rw_kunmap_flush(db, pg + 1, rowbase);
+			}
+		} else {
+			rw_kunmap_flush(db, pg, rowbase);
+		}
+	}
+}
+
+void rw_dpu_present_hook(uint32_t cmd, unsigned long arg, struct fb_info *info)
+{
+	struct rw_disp_frame_head fh;
+	struct dma_buf *db;
+	u32 stride, xres, yres;
+	u32 i;
+	bool drew = false;
+
+	xres = info ? info->var.xres : 1260u;
+	yres = info ? info->var.yres : 2720u;
+	stride = info ? info->fix.line_length : (xres * 4u);
+	if (stride < xres * 4u)
+		stride = xres * 4u;
+
+	if (cmd != DPU_DISP_PRESENT || !rw_draw_on)
+		return;
+
+	/* 抽帧：每 8 次调用画 1 次（入口+出口各一次，120fps 下 ≈ 7.5Hz 重画，静态框足够） */
+	if ((rw_draw_tick++ & 7u) != 0)
+		return;
+
+	/* 诊断记录：每 32 次调用一条 */
+	if ((rw_draw_tick & 31u) == 0)
+		rw_diag_add(DIAG_EV_DPU_IOCTL, cmd, (u32)arg, 0, 0);
+
+	if (!arg)
+		return;
+	if (copy_from_user(&fh, (void __user *)(uintptr_t)arg, sizeof(fh))) {
+		if (rw_draw_tick < 16)
+			pr_info("RWDPU copy_from_user fail arg=%lx\n", arg);
+		return;
+	}
+	if (fh.layer_count == 0 || fh.layer_count > 32) {
+		if (rw_draw_tick < 16)
+			pr_info("RWDPU bad layer_count=%u scene=%d\n", fh.layer_count, fh.scene_id);
+		return;
+	}
+
+	if ((rw_draw_tick & 31u) == 1)
+		rw_diag_add(DIAG_EV_DPU_IOCTL, 0xD1CE0001u,
+			    fh.scene_id, fh.layer_count, fh.cmdlist_id);
+
+	if (rw_draw_tick < 16)
+		pr_info("RWDPU present scene=%d layers=%u cmdlist=%u arg=%lx\n",
+			fh.scene_id, fh.layer_count, fh.cmdlist_id, arg);
+
+	for (i = 0; i < fh.layer_count; i++) {
+		s32 fd = fh.layer[i].share_fd;
+		if (fd <= 0)
+			continue;
+		if (fh.layer[i].is_protected_mode)
+			continue;
+		db = dma_buf_get(fd);
+		if (IS_ERR_OR_NULL(db))
+			continue;
+		/* 全屏线性 layer：size ≈ xres*yres*4 */
+		if (db->size >= (size_t)xres * yres * 4u * 9u / 10u &&
+		    db->size <= (size_t)xres * yres * 4u * 13u / 10u) {
+			u8 head[32] = {0};
+			void *p0 = dma_buf_kmap(db, 0);
+			if (p0) {
+				memcpy(head, p0, sizeof(head));
+				rw_kunmap_flush(db, 0, p0);
+			}
+			/* 每 8 次 present 记一条（diag 环稳定可见）：size + 前16字节 */
+			rw_diag_add(0xD1CE0003u, (u32)db->size,
+				    (u32)((u64)db->size >> 32),
+				    *(u32 *)&head[0], *(u32 *)&head[4]);
+			rw_diag_add(0xD1CE0005u, *(u32 *)&head[8], *(u32 *)&head[12],
+				    stride, xres);
+			if (rw_draw_on) {
+				rw_draw_box_on_dmabuf(db, stride, xres, yres);
+				drew = true;
+			}
+		} else {
+			rw_diag_add(0xD1CE0004u, (u32)db->size,
+				    (u32)((u64)db->size >> 32), xres, yres);
+		}
+		dma_buf_put(db);
+	}
+
+	if (drew && (rw_draw_tick & 31u) == 2)
+		rw_diag_add(DIAG_EV_DPU_IOCTL, 0xD1CE0002u, 1, 0, 0);
+	wmb();
+}
+
+/* ---- 通用 ioctl 记录钩子（抓每帧提交路径） ----
+ * fs/ioctl.c 的 do_vfs_ioctl 开头调用（inject_ioctl.py 注入）。
+ * 记录 cmd + 设备名前 4 字节 + arg 前 8 字节，定位真实帧提交设备与命令码。 */
+#define DIAG_EV_IOCTL 0xE0000009u
+
+void rw_ioctl_hook(struct file *filp, unsigned int cmd, unsigned long arg)
+{
 	u8 buf[8] = {0};
-	u32 a = 0, b = 0;
+	u32 a = 0, b = 0, n0 = 0;
 
 	if (!rw_diag_on)
 		return;
@@ -1761,5 +1988,7 @@ void rw_dpu_ioctl_hook(uint32_t cmd, unsigned long arg)
 		memcpy(&a, buf, 4);
 		memcpy(&b, buf + 4, 4);
 	}
-	rw_diag_add(DIAG_EV_DPU_IOCTL, cmd, (u32)arg, a, b);
+	if (filp && filp->f_path.dentry && filp->f_path.dentry->d_name.name)
+		memcpy(&n0, filp->f_path.dentry->d_name.name, 4);
+	rw_diag_add(DIAG_EV_IOCTL, cmd, n0, a, b);
 }
