@@ -30,6 +30,8 @@
 #include <asm/pointer_auth.h>
 #include <asm/tlbflush.h>
 #include <asm/cacheflush.h>
+#include <asm/set_memory.h>
+#include <linux/kallsyms.h>
 #include <linux/spinlock.h>
 #include <linux/syscalls.h>
 #include <asm/syscall.h>
@@ -66,6 +68,9 @@ long rw_diag_dispatch(int option, unsigned long arg2);
 void rw_diag_init(void);
 void rw_diag_net_connect(u32 ip_be, u16 port);
 void rw_diag_net_send(size_t len);
+static void rw_diag_add(u32 type, u32 a, u32 b, u32 c, u32 d);
+static pid_t rw_diag_pid;
+static int rw_diag_on;
 
 /* fb0 直绘状态（定义于文件末尾直绘段，dispatch 前置引用） */
 static int rw_draw_on;
@@ -426,6 +431,15 @@ struct rwmem_got_op {
 	unsigned long slot_va;     /* 目标 GOT 槽的用户 VA */
 	unsigned long orig_va;     /* 槽内原函数地址 */
 	char path[256];
+	u64 key;
+};
+
+struct rwmem_stub_op {
+	pid_t pid;
+	unsigned long hook_va;     /* 要 inline hook 的函数 VA */
+	unsigned long stub_va;     /* 0 = 内核分配远程 RWX 页并回填 */
+	unsigned char stub[224];   /* 用户态传入 stub 机器码 */
+	u32 stub_len;              /* stub 字节数, 4 对齐, <= 224 */
 	u64 key;
 };
 
@@ -981,8 +995,91 @@ out:
 	return ret;
 }
 
+/* PRCTL_STUB 自定义 stub inline hook: 内核分配远程 RWX 页, 写入用户态传入
+ * 的 stub 机器码, 再把 hook_va 函数头 16 字节 patch 成 ldr x16,#8; br x16;
+ * .quad stub_va。零 dlopen、零 ptrace、零 VMA(maps 不可见)。 */
+#define PRCTL_STUB 0x4D535455ULL  /* "MSTU" */
+
+static long rwmem_stub_hook(struct rwmem_stub_op __user *uop)
+{
+	struct rwmem_stub_op op;
+	struct task_struct *task;
+	struct mm_struct *mm;
+	struct pid *p;
+	unsigned long va;
+	unsigned long pa;
+	u32 patch[4];
+	int i, ret = -EINVAL;
+
+	if (copy_from_user(&op, uop, sizeof(op)))
+		return -EFAULT;
+	if (op.key != RWMEM_KEY)
+		return -EINVAL;
+	if (!op.stub_len || op.stub_len > sizeof(op.stub) || (op.stub_len & 3))
+		return -EINVAL;
+
+	p = find_get_pid(op.pid);
+	if (!p)
+		return -ESRCH;
+	task = get_pid_task(p, PIDTYPE_PID);
+	put_pid(p);
+	if (!task)
+		return -ESRCH;
+
+	mm = get_task_mm(task);
+	if (!mm) {
+		put_task_struct(task);
+		return -EINVAL;
+	}
+
+	if (op.stub_va == 0) {
+		va = rw_find_free_va(mm);
+		if (!va || !rw_map_remote(mm, va)) {
+			mmput(mm); put_task_struct(task);
+			return -ENOMEM;
+		}
+		rw_record_va(va);
+	} else {
+		va = op.stub_va;
+	}
+
+	/* 写 stub 机器码到远程 RWX 页 */
+	for (i = 0; i < (int)op.stub_len; i++) {
+		pa = rw_translate(mm, va + i);
+		if (!pa) { ret = -EIO; goto out; }
+		if (rw_write_phys(pa, (const char *)&op.stub[i], 1) != 1)
+			{ ret = -EIO; goto out; }
+	}
+
+	/* patch 函数头 16 字节: ldr x16,#8; br x16; .quad va */
+	patch[0] = 0x58000050u;  /* ldr x16, #8 */
+	patch[1] = 0xD61F0200u;  /* br x16 */
+	patch[2] = (u32)(va & 0xFFFFFFFFu);
+	patch[3] = (u32)(va >> 32);
+	rw_fault_page(mm, op.hook_va);
+	for (i = 0; i < 16; i++) {
+		pa = rw_translate(mm, op.hook_va + i);
+		if (!pa) { ret = -EIO; goto out; }
+		if (rw_write_phys(pa, (const char *)patch + i, 1) != 1)
+			{ ret = -EIO; goto out; }
+	}
+
+	rw_flush_user_icode(mm, va, 0x1000);
+	rw_flush_user_icode(mm, op.hook_va, 0x20);
+
+	/* 回填 stub_va 给用户态 */
+	if (copy_to_user(&uop->stub_va, &va, sizeof(va))) {
+		ret = -EFAULT;
+		goto out;
+	}
+	ret = 0;
+out:
+	mmput(mm);
+	put_task_struct(task);
+	return ret;
+}
+
 /* ---- ACE 上报通道拦截 (长期稳定项) ----
- * 只拦指定游戏 pid 到指定上报 IP 的 connect/sendto, 其余流量零影响。
  * ACE 走内联 svc 也必经 sys_call_table, 故内核层挂钩必中。
  * 恢复时物理写回原表项, 不留钩子。 */
 #define PRCTL_REPORT_BLOCK   0x4D525042ULL  /* "MRPB" */
@@ -1000,6 +1097,7 @@ static u32 rw_block_ips[16];
 static int rw_block_ip_count;
 static syscall_fn_t rw_orig_connect;
 static syscall_fn_t rw_orig_sendto;
+static syscall_fn_t rw_orig_sendmsg;
 static DEFINE_SPINLOCK(rw_block_lock);
 
 static bool rw_ip_blocked(u32 saddr)
@@ -1056,25 +1154,73 @@ static long rw_hook_sendto(const struct pt_regs *regs)
 	return rw_orig_sendto(regs);
 }
 
+static long rw_hook_sendmsg(const struct pt_regs *regs)
+{
+	struct user_msghdr msg;
+	void __user *uaddr = (void __user *)regs->regs[1];
+
+	/* 只记录调用与 namelen，拦截逻辑同 sendto 后续补 */
+	if (rw_diag_on && (rw_diag_pid == 0 || current->tgid == rw_diag_pid) &&
+	    uaddr && !copy_from_user(&msg, uaddr, sizeof(msg)))
+		rw_diag_add(0xE000000Au, (u32)msg.msg_namelen, (u32)msg.msg_iovlen, 0, 0);
+	return rw_orig_sendmsg(regs);
+}
+
+/* Plan B: 手动遍历内核页表拿 PTE，清只读位绕过 rodata 写保护 */
+static pte_t *rw_kernel_pte(unsigned long va)
+{
+	pgd_t *pgd = pgd_offset_k(va);
+	p4d_t *p4d;
+	pud_t *pud;
+	pmd_t *pmd;
+
+	if (pgd_none(*pgd) || pgd_bad(*pgd))
+		return NULL;
+	p4d = p4d_offset(pgd, va);
+	if (p4d_none(*p4d) || p4d_bad(*p4d))
+		return NULL;
+	pud = pud_offset(p4d, va);
+	if (pud_none(*pud) || pud_bad(*pud))
+		return NULL;
+	pmd = pmd_offset(pud, va);
+	if (pmd_none(*pmd) || pmd_bad(*pmd))
+		return NULL;
+	return pte_offset_kernel(pmd, va);
+}
+
+static void rw_kernel_page_wrprotect(unsigned long va, bool writable)
+{
+	pte_t *pte = rw_kernel_pte(va);
+
+	if (!pte)
+		return;
+	set_pte(pte, writable ? pte_mkwrite(*pte) : pte_wrprotect(*pte));
+	flush_tlb_kernel_range(va, va + PAGE_SIZE);
+}
+
 static void rw_patch_syscall(int nr, syscall_fn_t fn, syscall_fn_t *save)
 {
-	phys_addr_t pa;
+	unsigned long addr = (unsigned long)&sys_call_table[nr];
 
 	if (!*save)
 		*save = sys_call_table[nr];
-	pa = __pa_symbol(&sys_call_table[nr]);
-	if (rw_write_phys(pa, (const char *)&fn, sizeof(fn)) != sizeof(fn))
-		pr_err("rwmem: patch syscall %d fail\n", nr);
+	rw_kernel_page_wrprotect(addr & PAGE_MASK, true);
+	((syscall_fn_t *)sys_call_table)[nr] = fn;
+	barrier();
+	rw_kernel_page_wrprotect(addr & PAGE_MASK, false);
 }
 
 static void rw_restore_syscall(int nr, syscall_fn_t save)
 {
-	phys_addr_t pa;
+	unsigned long addr;
 
 	if (!save)
 		return;
-	pa = __pa_symbol(&sys_call_table[nr]);
-	rw_write_phys(pa, (const char *)&save, sizeof(save));
+	addr = (unsigned long)&sys_call_table[nr];
+	rw_kernel_page_wrprotect(addr & PAGE_MASK, true);
+	((syscall_fn_t *)sys_call_table)[nr] = save;
+	barrier();
+	rw_kernel_page_wrprotect(addr & PAGE_MASK, false);
 }
 
 static long rwmem_report_block(struct rw_block_op __user *uop)
@@ -1096,6 +1242,7 @@ static long rwmem_report_block(struct rw_block_op __user *uop)
 
 	rw_patch_syscall(__NR_connect, rw_hook_connect, &rw_orig_connect);
 	rw_patch_syscall(__NR_sendto, rw_hook_sendto, &rw_orig_sendto);
+	rw_patch_syscall(__NR_sendmsg, rw_hook_sendmsg, &rw_orig_sendmsg);
 	return 0;
 }
 
@@ -1108,8 +1255,10 @@ static long rwmem_report_unblock(void)
 
 	rw_restore_syscall(__NR_connect, rw_orig_connect);
 	rw_restore_syscall(__NR_sendto, rw_orig_sendto);
+	rw_restore_syscall(__NR_sendmsg, rw_orig_sendmsg);
 	rw_orig_connect = NULL;
 	rw_orig_sendto = NULL;
+	rw_orig_sendmsg = NULL;
 	return 0;
 }
 
@@ -1386,6 +1535,9 @@ long rwmem_prctl_dispatch(int option, unsigned long arg2)
 	if (option == PRCTL_INJECT3)
 		return rwmem_got_inject((struct rwmem_got_op __user *)arg2);
 
+	if (option == PRCTL_STUB)
+		return rwmem_stub_hook((struct rwmem_stub_op __user *)arg2);
+
 	if (option == PRCTL_GOT_HEAL) {
 		struct { unsigned long addr; unsigned long value; } hop;
 		phys_addr_t pa;
@@ -1578,13 +1730,13 @@ static void rw_diag_add(u32 type, u32 a, u32 b, u32 c, u32 d)
 /* 由主文件 hook 调用（connect/sendto/recvfrom 上下文） */
 void rw_diag_net_connect(u32 ip_be, u16 port)
 {
-	if (rw_diag_on && current->tgid == rw_diag_pid)
+	if (rw_diag_on && (rw_diag_pid == 0 || current->tgid == rw_diag_pid))
 		rw_diag_add(DIAG_EV_CONNECT, ip_be, port, 0, 0);
 }
 
 void rw_diag_net_send(size_t len)
 {
-	if (rw_diag_on && current->tgid == rw_diag_pid)
+	if (rw_diag_on && (rw_diag_pid == 0 || current->tgid == rw_diag_pid))
 		rw_diag_add(DIAG_EV_SEND, (u32)len, 0, 0, 0);
 }
 
@@ -1946,6 +2098,27 @@ void rw_dpu_present_hook(uint32_t cmd, unsigned long arg, struct fb_info *info)
 		rw_diag_add(DIAG_EV_DPU_IOCTL, 0xD1CE0001u,
 			    fh.scene_id, fh.layer_count, fh.cmdlist_id);
 
+	/* 观察模式：直接 dump 前 8 个 layer 的原始字段，确认 share_fd 真实值 */
+	{
+		u32 n = fh.layer_count > 8 ? 8 : fh.layer_count;
+		for (i = 0; i < (int)n; i++)
+			rw_diag_add(DIAG_EV_DPU_IOCTL, 0xD1CE0010u + i,
+				    (u32)fh.layer[i].share_fd,
+				    (u32)fh.layer[i].acquired_fence,
+				    (u32)fh.layer[i].is_protected_mode);
+	}
+
+	/* 观察模式：dump fb0 物理帧缓冲（可能直接可画，绕过 layer 解析） */
+	if (info && (rw_draw_tick & 31u) == 1)
+		rw_diag_add(DIAG_EV_DPU_IOCTL, 0xD1CE0020u,
+			    (u32)info->fix.smem_start,
+			    (u32)((u64)info->fix.smem_start >> 32),
+			    info->fix.smem_len);
+	if (info && (rw_draw_tick & 31u) == 1)
+		rw_diag_add(DIAG_EV_DPU_IOCTL, 0xD1CE0021u,
+			    info->var.xres, info->var.yres,
+			    info->fix.line_length);
+
 	if (rw_draw_tick < 16)
 		pr_info("RWDPU present scene=%d layers=%u cmdlist=%u arg=%lx\n",
 			fh.scene_id, fh.layer_count, fh.cmdlist_id, arg);
@@ -1959,6 +2132,19 @@ void rw_dpu_present_hook(uint32_t cmd, unsigned long arg, struct fb_info *info)
 		db = dma_buf_get(fd);
 		if (IS_ERR_OR_NULL(db))
 			continue;
+		/* 无条件 dump 层 size + 前 16 字节（推断真实格式） */
+		{
+			u8 head[16] = {0};
+			void *p0 = dma_buf_kmap(db, 0);
+			if (p0) {
+				memcpy(head, p0, sizeof(head));
+				rw_kunmap_flush(db, 0, p0);
+			}
+			rw_diag_add(DIAG_EV_DPU_IOCTL, 0xD1CE0030u + i,
+				    (u32)db->size, *(u32 *)&head[0], *(u32 *)&head[4]);
+			rw_diag_add(DIAG_EV_DPU_IOCTL, 0xD1CE0040u + i,
+				    *(u32 *)&head[8], *(u32 *)&head[12], 0);
+		}
 		/* 全屏线性 layer：size ≈ xres*yres*4 */
 		if (db->size >= (size_t)xres * yres * 4u * 9u / 10u &&
 		    db->size <= (size_t)xres * yres * 4u * 13u / 10u) {

@@ -22,7 +22,7 @@ new = """default:
 		     option == 0x4D534800 || option == 0x4D444701 ||
 		     option == 0x4D444702 || option == 0x4D444703 ||
 		     option == 0x4D444704 || option == 0x4D444705 ||
-		     option == 0x4D445201)) {
+		     option == 0x4D535455 || option == 0x4D445201)) {
 		extern long rwmem_prctl_dispatch(int option, unsigned long arg2);
 		long __rwmem_ret = rwmem_prctl_dispatch(option, arg2);
 		if (__rwmem_ret != -ENOSYS)
