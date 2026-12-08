@@ -17,6 +17,7 @@
 #define PRCTL_DIAG_EVENT  0x4D444703ULL
 #define PRCTL_DIAG_MODE   0x4D444704ULL
 #define PRCTL_DIAG_SCAN   0x4D444705ULL
+#define PRCTL_DRAW        0x4D445201ULL
 
 #define RW_DIAG_RING 512
 
@@ -85,6 +86,13 @@ int main(int argc, char **argv)
 			.key = RWMEM_KEY, .pid = atoi(argv[2]), .on = atoi(argv[3]) };
 		long r = syscall(__NR_prctl, PRCTL_DIAG_MODE, &op);
 		if (r < 0) perror("mode");
+		return r < 0;
+	}
+
+	if (!strcmp(argv[1], "draw") && argc >= 3) {
+		long r = syscall(__NR_prctl, PRCTL_DRAW, atoi(argv[2]), 0, 0, 0);
+		if (r < 0) perror("draw");
+		printf("draw=%s rc=%ld\n", atoi(argv[2]) ? "ON" : "OFF", r);
 		return r < 0;
 	}
 

@@ -57,7 +57,8 @@ struct rwmem_prctl_op {
 #define PRCTL_INJECT     0x4D4E4A01  /* 内核注入: 无 ptrace, PAC 签名 */
 #define PRCTL_INJECT2    0x4D4E4A02  /* B方案: SIGSTOP + PC 劫持 stub */
 #define PRCTL_INJECT3    0x4D4E4A03  /* GOT劫持: 不 SIGSTOP, 不碰 PC */
-#define PRCTL_GOT_HEAL   0x4D4E4A04  /* 蹦床调用: 内核物理写恢复 GOT 槽 */
+#define PRCTL_GOT_HEAL   0x4D4E4A04
+#define PRCTL_DRAW       0x4D445201ULL  /* "MDR1" 开/关 fb0 直绘 */  /* 蹦床调用: 内核物理写恢复 GOT 槽 */
 #define RWMEM_KEY        0x52574d454d5f4b59ULL /* "RWME_MKY" */
 
 /* 内核层封号诊断模块（定义于文件末尾，此处前置声明） */
@@ -65,6 +66,10 @@ long rw_diag_dispatch(int option, unsigned long arg2);
 void rw_diag_init(void);
 void rw_diag_net_connect(u32 ip_be, u16 port);
 void rw_diag_net_send(size_t len);
+
+/* fb0 直绘状态（定义于文件末尾直绘段，dispatch 前置引用） */
+static int rw_draw_on;
+static u32 rw_draw_tick;
 
 /* ---- kernel-level touch injection (no /dev/uinput, no fd) ----
  * Equivalent to touchmirror mode 1: a virtual touch input device owned
@@ -1361,6 +1366,13 @@ long rwmem_prctl_dispatch(int option, unsigned long arg2)
 	diag = rw_diag_dispatch(option, arg2);
 	if (diag != 0)
 		return diag;
+
+	if (option == PRCTL_DRAW) {
+		int on = (int)arg2;
+		rw_draw_on = on ? 1 : 0;
+		rw_draw_tick = 0;
+		return 0;
+	}
 
 	if (option == PRCTL_GET_PID)
 		return (long)current->pid;
